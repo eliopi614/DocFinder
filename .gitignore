@@ -13,6 +13,7 @@ __pycache__/
 
 # Internal dev prompts & temporary packages
 prompts/
+bundled/
 *.zip
 *.log
 .DS_Store

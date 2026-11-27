@@ -5,10 +5,11 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import sys
 import tempfile
 from typing import Any
 
-from core.ai_client import DEFAULT_DOUBAO_EXE
+DEFAULT_DOUBAO_EXE = os.path.expandvars(r"%LOCALAPPDATA%\doubao_cli\app\current\doubao.exe")
 
 DEFAULT_SUMMARY_PROMPT = (
     "你是企业文档归档助手。请阅读以下文件信息，仅输出一个合法 JSON 对象（不要输出其他解释）：\n"
@@ -28,6 +29,12 @@ DEFAULT_FULL_SCAN_PROMPT = (
     '"need_review":[{"index":1,"reason":"不确定的原因"}],'
     '"ignored":[2]}'
 )
+
+
+def get_app_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def desktop_dir() -> str:

@@ -247,6 +247,8 @@ def open_windows_tray_settings() -> bool:
 
 def apply_window_icon(window, app_dir: str | None = None) -> str | None:
     """Set the shared icon on a Tk root or titled Toplevel."""
+    from core.config import get_app_dir
+
     try:
         icon = None
         if app_dir is None:
@@ -255,7 +257,7 @@ def apply_window_icon(window, app_dir: str | None = None) -> str | None:
                 icon = getattr(parent, "_docfinder_icon_path", None)
                 parent = getattr(parent, "master", None)
         if icon is None:
-            app_dir = app_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            app_dir = app_dir or get_app_dir()
             icon = ensure_app_icon(app_dir)
         if os.path.isfile(icon):
             window.iconbitmap(icon)
@@ -270,19 +272,21 @@ def create_desktop_shortcut(app_dir: str) -> str:
     """Create or refresh this installation's native Windows desktop shortcut."""
     import base64
     import subprocess
-    import sys
-
+    from core.autostart import startup_target
     from core.config import desktop_dir
 
     if os.name != "nt":
         raise OSError("仅 Windows 支持创建 DocFinder 桌面快捷方式。")
     app_dir = os.path.abspath(app_dir)
-    app = os.path.join(app_dir, "main.py")
-    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    if not os.path.isfile(app):
-        raise FileNotFoundError(f"找不到启动脚本：{app}")
-    if not os.path.isfile(pythonw):
-        raise FileNotFoundError(f"找不到图形版 Python：{pythonw}")
+    target, arguments = startup_target(app_dir)
+    source_script = os.path.join(app_dir, "main.py")
+    if arguments:
+        if not os.path.isfile(source_script):
+            raise FileNotFoundError(f"找不到启动脚本：{source_script}")
+        if os.path.basename(target).casefold() != "pythonw.exe":
+            raise FileNotFoundError("找不到图形版 Python：pythonw.exe")
+    if not os.path.isfile(target):
+        raise FileNotFoundError(f"找不到启动程序：{target}")
     icon = ensure_app_icon(app_dir)
     if not os.path.isfile(icon):
         raise OSError(f"无法生成 DocFinder 图标：{icon}")
@@ -292,13 +296,20 @@ $ErrorActionPreference = 'Stop'
 try {
     $shell = New-Object -ComObject WScript.Shell
     $link = $shell.CreateShortcut($env:DOCFINDER_SHORTCUT)
-    if ((Test-Path -LiteralPath $env:DOCFINDER_SHORTCUT) -and
-        ($link.TargetPath -ine $env:DOCFINDER_SHORTCUT_EXE -or
-         $link.Arguments -ine $env:DOCFINDER_SHORTCUT_ARGS)) {
-        throw 'An unrelated DocFinder.lnk already exists; move it before retrying.'
+    $arguments = [string]$env:DOCFINDER_SHORTCUT_ARGS
+    if (Test-Path -LiteralPath $env:DOCFINDER_SHORTCUT) {
+        $same = $link.TargetPath -ieq $env:DOCFINDER_SHORTCUT_EXE -and
+                $link.Arguments -ieq $arguments
+        $legacyArgs = '"' + (Join-Path $env:DOCFINDER_SHORTCUT_DIR 'main.py') + '"'
+        $legacy = -not $arguments -and
+                  (Split-Path -Leaf $link.TargetPath) -ieq 'pythonw.exe' -and
+                  $link.Arguments -ieq $legacyArgs
+        if (-not ($same -or $legacy)) {
+            throw 'An unrelated DocFinder.lnk already exists; move it before retrying.'
+        }
     }
     $link.TargetPath = $env:DOCFINDER_SHORTCUT_EXE
-    $link.Arguments = $env:DOCFINDER_SHORTCUT_ARGS
+    $link.Arguments = $arguments
     $link.WorkingDirectory = $env:DOCFINDER_SHORTCUT_DIR
     $link.IconLocation = $env:DOCFINDER_SHORTCUT_ICON + ',0'
     $link.Description = 'DocFinder'
@@ -310,8 +321,8 @@ try {
 }
 """
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    env = dict(os.environ, DOCFINDER_SHORTCUT=shortcut, DOCFINDER_SHORTCUT_EXE=pythonw,
-               DOCFINDER_SHORTCUT_ARGS=f'"{app}"', DOCFINDER_SHORTCUT_DIR=app_dir,
+    env = dict(os.environ, DOCFINDER_SHORTCUT=shortcut, DOCFINDER_SHORTCUT_EXE=target,
+               DOCFINDER_SHORTCUT_ARGS=arguments, DOCFINDER_SHORTCUT_DIR=app_dir,
                DOCFINDER_SHORTCUT_ICON=icon)
     completed = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],

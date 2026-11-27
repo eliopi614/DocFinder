@@ -20,15 +20,14 @@ import tempfile
 import time
 from typing import Any, Iterable
 
+from .config import DEFAULT_DOUBAO_EXE, get_app_dir
 from .quota import _envelope, current_task
 
-DEFAULT_DOUBAO_EXE = os.path.expandvars(r"%LOCALAPPDATA%\doubao_cli\app\current\doubao.exe")
 DEFAULT_MODEL = "person-deepseek-v4-1-flash-261017"
 DEFAULT_EFFORT = "low"
 
-_APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LOG_DIR = os.path.join(_APP_DIR, "data", "logs")
-WORK_DIR = os.path.join(_APP_DIR, "data", "ai_work")
+LOG_DIR = None
+WORK_DIR = None
 _TEXT_KEYS = ("text", "content", "answer", "message", "output", "response", "reply", "data")
 _DECODER = json.JSONDecoder()
 
@@ -107,12 +106,13 @@ class DocumentReadError(DoubaoError):
 def save_raw_output(raw: str, tag: str = "ai") -> str:
     """把原始输出落盘到 data/logs，返回文件路径。"""
     try:
-        os.makedirs(LOG_DIR, exist_ok=True)
+        log_dir = LOG_DIR or os.path.join(get_app_dir(), "data", "logs")
+        os.makedirs(log_dir, exist_ok=True)
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         # Several batches can fail within one Windows clock tick.
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", prefix=f"{tag}_raw_{stamp}_",
-            suffix=".txt", dir=LOG_DIR, delete=False,
+            suffix=".txt", dir=log_dir, delete=False,
         ) as log:
             log.write(raw or "")
             return log.name
@@ -356,7 +356,8 @@ def _run_doubao(prompt: str, doubao_exe: str | None = None, timeout: int = 180, 
     exe = resolve_exe(doubao_exe)
     if not os.path.isfile(exe):
         raise DoubaoError(f"找不到豆包 CLI：{exe}")
-    args = [exe, "-C", read_directory or WORK_DIR, "--model", DEFAULT_MODEL,
+    work_dir = read_directory or WORK_DIR or os.path.join(get_app_dir(), "data", "ai_work")
+    args = [exe, "-C", work_dir, "--model", DEFAULT_MODEL,
             "--effort", DEFAULT_EFFORT, "--output-format", "json"]
     if session_id:
         args.extend(("--resume", session_id))
@@ -375,7 +376,7 @@ def _run_doubao(prompt: str, doubao_exe: str | None = None, timeout: int = 180, 
 
     deadline = time.monotonic() + timeout
     try:
-        os.makedirs(WORK_DIR, exist_ok=True)
+        os.makedirs(work_dir, exist_ok=True)
         safe_prompt = prompt.encode("utf-8", errors="ignore").decode("utf-8")
         proc = run(
             [*args, "-"], safe_prompt, input=safe_prompt.encode("utf-8"), capture_output=True,

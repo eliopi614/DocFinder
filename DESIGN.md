@@ -1,4 +1,4 @@
-# DocFinder V2.6 接口契约
+# DocFinder V2.7 接口契约
 
 架构、产品流程和验收标准见 [DESIGN-V2.0.md](DESIGN-V2.0.md)。运行环境为 Windows、Python 3.10 标准库、Tkinter 和 ctypes。豆包工作 CLI 由用户安装并登录。
 
@@ -39,7 +39,7 @@
 ## UI 模块
 
 - `ui.library_dialog.LibraryDialog(master, db, config_path, *, roots=None, mode="A", autostart=False, from_onboarding=False, on_import=None, on_complete=None)` 管理工作区和入库。普通管理从扫描、复核到确认入库。首次建库时，A 自动入库，B 自动分类后等待确认，C 默认不勾选并允许另选文件。每页最多 300 行，勾选状态跨页保留。`on_import()` 通知主窗口刷新，首次建库成功时 `on_complete(dialog)` 通知向导完成。
-- `ui.onboarding.OnboardingWizard` 按豆包 CLI、托盘与右键、工作区、首次入库顺序显示四页。通过相同的资料库入口开始建库，成功回调写入 `onboarding_done=True`。`SettingsDialog` 管理 CLI 路径和关闭行为。
+- `ui.onboarding.OnboardingWizard` 依次显示环境配置与授权、选择工作区与首次建库。AI 模式须找到 CLI 并确认登录才能继续，离线模式自动配置本地入口。资料库回调确认建库完成后写入 `onboarding_done=True`。`SettingsDialog` 保留 CLI 路径、托盘、自启、快捷方式和右键菜单设置。
 - `ui.tray_app.DocFinderApp` 管理窗口、托盘、子窗口单实例、同步和 AI 队列。AI 粗读和精读更新对应行、看板和进度。状态筛选可与格式和搜索叠加。全选当前可勾选当前条件下的全部文件，包含暂未渲染的结果。盘点、粗读和精读可打开实时任务日志。右侧分栏显示当前行的完整元数据与单文件操作。跨进程标签更新由每 1.5 秒读取一次 `data_version` 触发刷新。
 - `ui.tag_dialog.show_tag_dialog(paths, db_path, master=None)` 打开标签编辑窗口。`launch_batch_tag_dialog(paths, db_path)` 提供资源管理器入口。
 - 扫描、分类、入库、同步和 AI 请求在后台线程执行。工作线程通过队列发布结果，Tk 主线程用 `after()` 处理。拥有者窗口通过 `transient` 关联子窗口，重开时把已有实例提到前台。

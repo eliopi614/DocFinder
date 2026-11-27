@@ -95,12 +95,15 @@ class V22UiTests(unittest.TestCase):
         self.app._open_onboarding()
         wizard = self.app._onboarding_win
         self.assertFalse(wizard.consent.get())
-        self.assertEqual(str(wizard.cli_actions[-1].cget("state")), "disabled")
-        wizard.consent.set(True)
-        wizard._controls()
-        self.assertEqual(str(wizard.cli_actions[-1].cget("state")), "normal")
-        wizard._skip_ai()
-        wizard._show_step(3)
+        self.assertEqual(str(wizard.next.cget("state")), "normal")
+        self.assertEqual(str(wizard.login_button.cget("state")), "disabled")
+        with patch("ui.onboarding._configure_local_environment", return_value=(True, [])):
+            wizard._next()
+            deadline = time.monotonic() + 3
+            while wizard.busy and time.monotonic() < deadline:
+                self.app.root.update()
+                time.sleep(.01)
+        self.assertEqual(wizard.step, 1)
         self.assertEqual(str(wizard.ai_mode.cget("state")), "disabled")
         self.assertEqual(str(self.app.ai_btn.cget("state")), "disabled")
 

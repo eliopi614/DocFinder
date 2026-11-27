@@ -14,12 +14,8 @@ import socket
 import sys
 import threading
 
-ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
-if ROOT_DIR not in sys.path:
-    sys.path.insert(0, ROOT_DIR)
+from core.config import get_app_dir
 
-DATA_DIR = os.path.join(ROOT_DIR, "data")
-DB_PATH = os.path.join(DATA_DIR, "docfinder.db")
 TRAY_ADDRESS = ("127.0.0.1", 48922)
 
 
@@ -60,9 +56,13 @@ def _safe_stdout() -> None:
             pass
 
 
+def _db_path() -> str:
+    return os.path.join(get_app_dir(), "data", "docfinder.db")
+
+
 def ensure_db_dir() -> None:
     try:
-        os.makedirs(DATA_DIR, exist_ok=True)
+        os.makedirs(os.path.dirname(_db_path()), exist_ok=True)
     except OSError:
         pass
 
@@ -121,7 +121,7 @@ def cmd_tray() -> int:
         try:
             from ui.tray_app import run_tray_app
 
-            run_tray_app(DB_PATH, show_requested=show_requested)
+            run_tray_app(_db_path(), show_requested=show_requested)
         finally:
             stopping.set()
     return 0
@@ -133,7 +133,7 @@ def cmd_tag(paths: list[str]) -> int:
     if not paths:
         print("--tag 需要至少一个文件或文件夹路径")
         return 2
-    merged = launch_batch_tag_dialog(paths, DB_PATH)
+    merged = launch_batch_tag_dialog(paths, _db_path())
     return 0 if merged is not None else 0
 
 
@@ -151,7 +151,7 @@ def cmd_sync(dirs: list[str]) -> int:
     if not valid:
         print("没有可同步的有效目录")
         return 2
-    db = DocFinderDB(DB_PATH)
+    db = DocFinderDB(_db_path())
     try:
         result = sync_directories(db, valid)
     finally:

@@ -15,7 +15,7 @@ from typing import Dict, List, Optional
 
 from core.ai_client import DoubaoError, RATE_LIMIT_MESSAGE
 from core.file_removal import remove_selected
-from core.config import ai_allowed, load_config
+from core.config import ai_allowed, get_app_dir, load_config
 from core.quota import QuotaTracker
 from core.db import _path_key
 from ui.app_icon import apply_window_icon
@@ -64,8 +64,7 @@ _STATE_LABELS = (
 
 
 def _default_db_path() -> str:
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(root, "data", "docfinder.db")
+    return os.path.join(get_app_dir(), "data", "docfinder.db")
 
 
 def _as_list(value) -> List[str]:
@@ -200,7 +199,7 @@ class DocFinderApp:
         self._date_to = ""
 
         self.root = tk.Tk()
-        self.root.title("DocFinder V2.6 · AI 文档搜索")
+        self.root.title("DocFinder V2.7 · AI 文档搜索")
         self.root.configure(bg=_BG)
         self.root.geometry("1180x720")
         self.root.minsize(960, 620)
@@ -264,7 +263,7 @@ class DocFinderApp:
             self._db_error = str(exc)
 
     def _app_dir(self) -> str:
-        return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return get_app_dir()
 
     def _config_path(self) -> str:
         return os.path.join(self._app_dir(), "data", "config.json")
@@ -478,7 +477,7 @@ class DocFinderApp:
              "把勾选文件的副本交给豆包逐份读取，可能更耗额度。推荐用于读取失败的扫描 PDF 或旧 DOC。"),
             ("资料库管理", self._open_library, "从指定目录查找新文档，选择全部入库、交给 AI 筛选或自己勾选。"),
             ("同步", self._sync_clicked, "检查默认工作区中已入库文件的移动和删除，并统计发现的新文档。"),
-            ("新手向导", self._open_onboarding, "分四步配置豆包、托盘与右键菜单、工作区，并完成首次建库。"),
+            ("新手向导", self._open_onboarding, "两步完成环境配置、授权、工作区选择和首次建库。"),
             ("每日领额度", self._open_credits, "查看如何在豆包电脑版手动领取免费额度。"),
             ("设置", self._open_settings, "更换豆包 CLI 路径，或设置点 X 时是隐藏到托盘还是退出。"),
         )
@@ -1132,7 +1131,7 @@ class DocFinderApp:
         if not paths:
             owned_message(owner, messagebox.showinfo, "全量重跑精读", "资料库暂无可精读文件。")
             return
-        if owned_message(owner, messagebox.askyesno, "按 V2.6 新规则全量重跑精读",
+        if owned_message(owner, messagebox.askyesno, "按 V2.7 新规则全量重跑精读",
                          f"将处理资料库中全部 {len(paths)} 个文件，更新 AI 摘要和 AI 标签，"
                          "保留手动标签。此操作会消耗豆包额度，是否继续？"):
             self._start_ai_tag("fine", paths=paths)

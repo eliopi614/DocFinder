@@ -10,6 +10,8 @@ from datetime import date, datetime
 from pathlib import Path
 from threading import Lock
 
+from .config import get_app_dir
+
 _current = ContextVar("docfinder_ai_task", default=None)
 _KINDS = {"coarse", "fine", "direct", "inventory", "search"}
 
@@ -84,8 +86,8 @@ class _Task:
 
 
 class QuotaTracker:
-    def __init__(self, stats_path):
-        self.path = Path(stats_path)
+    def __init__(self, stats_path=None):
+        self.path = Path(stats_path) if stats_path is not None else Path(get_app_dir()) / "data" / "ai_stats.json"
         self._lock = Lock()
         try:
             state = json.loads(self.path.read_text(encoding="utf-8"))

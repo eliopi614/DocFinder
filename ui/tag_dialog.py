@@ -14,6 +14,7 @@ import socket
 import time
 from typing import Iterable, List, Optional
 
+from core.config import get_app_dir
 from ui.app_icon import apply_window_icon
 
 AGGREGATE_HOST = "127.0.0.1"
@@ -845,11 +846,12 @@ def _drop_topmost(win) -> None:
 # --------------------------------------------------------------------------- #
 # 对外接口
 # --------------------------------------------------------------------------- #
-def launch_batch_tag_dialog(paths: List[str], db_path: str) -> List[str]:
+def launch_batch_tag_dialog(paths: List[str], db_path: str | None = None) -> List[str]:
     """右键批量打标入口：单实例聚合后只弹出一个窗口。
 
     返回最终参与打标的路径列表（供 main.py 调试/日志使用）。
     """
+    db_path = db_path or _default_db_path()
     seed = _normalize_paths(paths)
 
     server = _try_listen()
@@ -876,16 +878,16 @@ def launch_batch_tag_dialog(paths: List[str], db_path: str) -> List[str]:
     return merged
 
 
-def show_tag_dialog(paths: List[str], db_path: str, master=None) -> None:
+def show_tag_dialog(paths: List[str], db_path: str | None = None, master=None) -> None:
     """不聚合、直接在指定父窗口内弹出打标窗（供托盘界面「编辑标签」使用）。"""
-    _show_tag_dialog(_normalize_paths(paths), db_path, master=master)
+    _show_tag_dialog(_normalize_paths(paths), db_path or _default_db_path(), master=master)
+
+
+def _default_db_path() -> str:
+    return os.path.join(get_app_dir(), "data", "docfinder.db")
 
 
 if __name__ == "__main__":  # 便于快速手测
     import sys
 
-    _paths = sys.argv[1:]
-    _db = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "docfinder.db"
-    )
-    print(launch_batch_tag_dialog(_paths, _db))
+    print(launch_batch_tag_dialog(sys.argv[1:]))

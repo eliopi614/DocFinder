@@ -1,4 +1,4 @@
-"""Four-step setup wizard and settings for DocFinder."""
+"""Two-step setup wizard and settings for DocFinder."""
 
 from __future__ import annotations
 
@@ -11,13 +11,13 @@ import tempfile
 import threading
 import tkinter as tk
 import webbrowser
-from tkinter import filedialog, messagebox, ttk
+from tkinter import messagebox, ttk
 
 from ui.app_icon import apply_window_icon
 from ui.dialog_focus import owned_message
 from ui.library_dialog import MODES, WorkspaceList, front_dialog
 
-from core.config import load_config, save_config
+from core.config import get_app_dir, load_config, save_config
 from core.db import _path_key
 from core.library import iter_work_documents
 
@@ -83,6 +83,7 @@ def _run_png_login(exe, cwd, on_qr):
 def discover_doubao_cli() -> str | None:
     """Search common Windows locations and PATH for Doubao CLI (never matching desktop GUI)."""
     candidates: list[str] = [
+        os.path.join(get_app_dir(), "bundled", "doubao_cli", "doubao.exe"),
         os.path.expandvars(r"%LOCALAPPDATA%\doubao_cli\app\current\doubao.exe"),
         os.path.expandvars(r"%APPDATA%\npm\doubao.cmd"),
         os.path.expandvars(r"%APPDATA%\npm\doubao.exe"),
@@ -119,11 +120,11 @@ def _auth_status(exe):
     result = subprocess.run(args, env=env, capture_output=True, timeout=15, encoding="utf-8",
                             errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     text = _ANSI.sub("", result.stdout + "\n" + result.stderr).casefold()
-    if any(marker in text for marker in ("未登录", "尚未登录", "not logged in", "not authenticated")):
-        return "账号未登录。可以一键登录，也可以跳过。"
+    if any(marker in text for marker in ("未登录", "尚未登录", "not logged in", "not authenticated", "unauthenticated")):
+        return False, "账号未登录，请点击「扫码登录豆包」。"
     if result.returncode == 0 and any(marker in text for marker in ("登录成功", "已登录", "authenticated", "logged in")):
-        return "账号已登录。"
-    return f"无法确认登录状态（退出码 {result.returncode}）。"
+        return True, "豆包账号已登录，可以进入下一步。"
+    return False, f"未能确认登录状态（退出码 {result.returncode}），请扫码登录后重试。"
 
 
 def _tray_settings_controls(parent, owner):
@@ -175,16 +176,126 @@ def _tick_checkbutton(parent, text, variable):
     return button
 
 
+def _run_setup_command(exe, *args, timeout, extra_path=None):
+    command, env = _cli_command(exe, *args)
+    if extra_path:
+        env = dict(os.environ if env is None else env)
+        env["PATH"] = extra_path + os.pathsep + env.get("PATH", "")
+    try:
+        result = subprocess.run(command, env=env, capture_output=True, encoding="utf-8",
+                                errors="replace", timeout=timeout,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("操作超时，请检查网络或安装窗口后重试。") from exc
+    if result.returncode:
+        detail = (result.stderr.strip() or result.stdout.strip())[-260:]
+        raise RuntimeError(detail or f"安装程序退出码 {result.returncode}")
+
+
+def _find_npm():
+    candidate = shutil.which("npm.cmd") or shutil.which("npm")
+    if candidate:
+        return candidate
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+                 os.environ.get("LOCALAPPDATA")):
+        if base:
+            for directory in (os.path.join(base, "nodejs"), os.path.join(base, "Programs", "nodejs")):
+                path = os.path.join(directory, "npm.cmd")
+                if os.path.isfile(path):
+                    return path
+    return None
+
+
+def _refresh_node_path(npm):
+    if npm:
+        directory = os.path.dirname(npm)
+        path = os.environ.get("PATH", "")
+        if directory and _path_key(directory) not in {_path_key(entry) for entry in path.split(os.pathsep) if entry}:
+            # Keep freshly installed Node visible to npm shims in this running application.
+            os.environ["PATH"] = directory + os.pathsep + path
+
+
+def _find_or_install_cli(configured, progress):
+    if configured:
+        path = os.path.abspath(os.path.expandvars(configured))
+        if os.path.isfile(path) and "\\doubao\\application\\doubao.exe" not in path.casefold():
+            if path.lower().endswith((".cmd", ".bat")):
+                _refresh_node_path(_find_npm())
+            return path
+    found = discover_doubao_cli()
+    if found:
+        if found.lower().endswith((".cmd", ".bat")):
+            _refresh_node_path(_find_npm())
+        return found
+    npm = _find_npm()
+    if not npm:
+        winget = shutil.which("winget.exe") or shutil.which("winget")
+        if not winget:
+            raise RuntimeError("电脑没有 npm 或 winget。请先安装 Node.js LTS，再点击「一键配置环境」。")
+        progress("正在用 winget 安装 Node.js LTS，请留意 Windows 安装提示…")
+        try:
+            _run_setup_command(winget, "install", "-e", "--id", "OpenJS.NodeJS.LTS",
+                               "--accept-source-agreements", "--accept-package-agreements", timeout=600)
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError(f"Node.js 自动安装失败。请手动安装 Node.js LTS 后重试。\n{exc}") from exc
+        npm = _find_npm()
+        if not npm:
+            raise RuntimeError("Node.js 安装后仍未找到 npm。请重开 DocFinder，或确认 Node.js 已安装并重试。")
+    _refresh_node_path(npm)
+    progress("正在通过 npm 安装豆包工作 CLI…")
+    try:
+        _run_setup_command(npm, "install", "-g", "@bytedance/doubao-cli",
+                           "--registry=https://registry.npmjs.org/", timeout=300,
+                           extra_path=os.path.dirname(npm))
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(f"豆包 CLI 安装失败。请检查网络后重试，或在设置中指定已安装的 CLI。\n{exc}") from exc
+    found = discover_doubao_cli()
+    if not found:
+        raise RuntimeError("安装已完成，但未找到豆包 CLI。可重开 DocFinder 后再试，或在设置中指定 CLI。")
+    return found
+
+
+def _configure_context_menu(app_dir, install):
+    script = "install_context_menu.ps1" if install else "uninstall_context_menu.ps1"
+    path = os.path.join(app_dir, "scripts", script)
+    if not os.path.isfile(path):
+        raise FileNotFoundError("程序目录缺少右键菜单脚本，请核对安装包中的 scripts 文件夹。")
+    _run_setup_command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path, timeout=30)
+
+
+def _configure_local_environment(app_dir, progress):
+    from core.autostart import is_autostart_enabled, set_autostart
+    from ui.app_icon import create_desktop_shortcut
+
+    def startup():
+        if not is_autostart_enabled(app_dir) and not set_autostart(True, app_dir):
+            raise OSError("Windows 拒绝修改开机启动设置。")
+
+    errors = []
+    autostart = False
+    for label, action in (("开机自启", startup), ("资源管理器右键菜单", lambda: _configure_context_menu(app_dir, True)),
+                          ("桌面快捷方式", lambda: create_desktop_shortcut(app_dir))):
+        progress(f"正在配置{label}…")
+        try:
+            action()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            errors.append(f"{label}：{exc}")
+        else:
+            if label == "开机自启":
+                autostart = True
+    return autostart, errors
+
+
 class OnboardingWizard(tk.Toplevel):
-    TITLES = ("豆包 CLI", "托盘与右键", "工作区", "首次入库")
+    TITLES = ("环境配置与授权", "选择工作区与首次建库")
 
     def __init__(self, master, app_dir, db, config_path, *, open_library,
                  on_done=None, on_config_changed=None):
         super().__init__(master)
         self.transient(master)
         apply_window_icon(self, app_dir)
-        self.title("DocFinder V2.6 · 新手向导")
-        self.geometry("680x500")
+        self.title("DocFinder V2.7 · 新手向导")
+        self.geometry("680x515")
         self.resizable(False, False)
         self.app_dir = app_dir
         self.db = db
@@ -195,20 +306,21 @@ class OnboardingWizard(tk.Toplevel):
         self.library = None
         self.step = 0
         self.busy = False
+        self.local_done = False
+        self.cli = None
+        self.logged_in = False
         self.events = queue.SimpleQueue()
         self.estimate_stop = threading.Event()
         self.estimate_job = None
         self.estimate_id = 0
         cfg = load_config(config_path)
-        self.doubao_var = tk.StringVar(value=cfg.get("doubao_exe", ""))
         self.consent = tk.BooleanVar(value=cfg["ai_consent_granted"])
-        self.tray_var = tk.BooleanVar(value=cfg.get("close_to_tray", True))
         self.mode = tk.StringVar(value="A")
         self.heading = tk.StringVar()
-        self.cli_status = tk.StringVar(value="可以查找已安装的豆包 CLI，或跳过，在离线模式下建库。")
-        self.tray_status = tk.StringVar()
+        self.status = tk.StringVar()
+        self.gate = tk.StringVar()
+        self.auth = tk.StringVar()
         self.estimate_status = tk.StringVar()
-        self.cli_actions = []
         self._build(cfg.get("watch_dirs", []))
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.poll_job = self.after(80, self._poll)
@@ -218,124 +330,95 @@ class OnboardingWizard(tk.Toplevel):
         body = ttk.Frame(self, padding=18)
         body.pack(fill="both", expand=True)
         ttk.Label(body, textvariable=self.heading, font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w")
-        self.content = ttk.Frame(body)
-        self.content.pack(fill="both", expand=True, pady=12)
-        self.pages = [ttk.Frame(self.content) for _ in self.TITLES]
-        self._cli_page(self.pages[0])
-        self._tray_page(self.pages[1])
-        page = self.pages[2]
-        ttk.Label(page, text="自动扫描仅包含 Word、PPT、PDF 和 Excel 文档。").pack(anchor="w", pady=(0, 8))
-        self.workspace = WorkspaceList(page, roots, self._estimate)
-        self.workspace.pack(fill="x")
-        ttk.Label(page, textvariable=self.estimate_status).pack(anchor="w", pady=8)
-
-        page = self.pages[3]
-        self.ai_mode = None
-        for (mode, label), detail in zip(MODES, (
-            "将工作区中发现的未入库文档直接加入资料库。",
-            "豆包根据文件名给出建议，勾选确认后入库。",
-            "自己勾选扫描结果，也可以添加指定文件。",
-        )):
-            button = ttk.Radiobutton(page, value=mode, text=label, variable=self.mode)
-            button.pack(anchor="w")
-            if mode == "B":
-                self.ai_mode = button
-            ttk.Label(page, text=detail, wraplength=480).pack(anchor="w", padx=24, pady=(2, 8))
-
-        ttk.Label(page, text="AI 已关闭时，可在「设置」重新开启 AI 粗读。").pack(anchor="w")
         footer = ttk.Frame(body)
-        footer.pack(fill="x")
-        self.back = ttk.Button(footer, text="上一步", command=lambda: self._show_step(self.step - 1))
+        footer.pack(side="bottom", fill="x")
+        self.back = ttk.Button(footer, text="上一步", command=lambda: self._show_step(0))
         self.back.pack(side="left")
-        self.skip = ttk.Button(footer, text="跳过（不用 AI 功能）", command=self._skip_ai)
-        self.skip.pack(side="right", padx=(8, 0))
         self.next = ttk.Button(footer, command=self._next)
         self.next.pack(side="right")
+        ttk.Label(body, textvariable=self.status, wraplength=625, justify="left").pack(side="bottom", fill="x", pady=5)
+        self.gate_label = ttk.Label(body, textvariable=self.gate, wraplength=625, foreground="#8A4B10")
+        self.gate_label.pack(side="bottom", fill="x", pady=(0, 2))
+        content = ttk.Frame(body)
+        content.pack(fill="both", expand=True, pady=(12, 0))
+        self.pages = [ttk.Frame(content) for _ in self.TITLES]
+        page = self.pages[0]
+        ttk.Label(page, text="资料库和标签保存在本地。\n使用 AI 时，文件名、正文节选或搜索语句会发送给豆包。\n"
+                  "敏感文件请勿使用 AI。", justify="left").pack(anchor="w", pady=(0, 8))
+        self.choices = []
+        for value, text in ((True, "同意允许豆包 CLI 读取文件（推荐，开启 AI 智能标签与摘要）"),
+                            (False, "暂不允许（仅使用本地离线检索与手动打标签）")):
+            button = ttk.Radiobutton(page, text=text, value=value, variable=self.consent, command=self._controls)
+            button.pack(anchor="w", pady=3)
+            self.choices.append(button)
+        self.ai_actions = ttk.Frame(page)
+        self.setup_button = ttk.Button(self.ai_actions, text="1. 一键配置环境", command=self._configure_ai)
+        self.login_button = ttk.Button(self.ai_actions, text="2. 扫码登录豆包", command=self._login)
+        for button in (self.setup_button, self.login_button):
+            button.pack(anchor="w", ipadx=8, ipady=6, pady=4)
+        self.auth_label = ttk.Label(self.ai_actions, textvariable=self.auth)
+        self.auth_label.pack(anchor="w", pady=4)
+        self.offline_button = ttk.Button(page, text="一键开启本地快捷方式与右键菜单",
+                                         command=self._configure_offline)
+        page = self.pages[1]
+        ttk.Label(page, text="自动扫描仅包含 Word、PPT、PDF 和 Excel 文档。").pack(anchor="w", pady=(0, 6))
+        self.workspace = WorkspaceList(page, roots, self._estimate)
+        self.workspace.pack(fill="x")
+        ttk.Label(page, textvariable=self.estimate_status).pack(anchor="w", pady=(5, 10))
+        ttk.Label(page, text="首次入库方式").pack(anchor="w")
+        for mode, label in MODES:
+            button = ttk.Radiobutton(page, value=mode, text=label, variable=self.mode)
+            button.pack(anchor="w", pady=3)
+            if mode == "B":
+                self.ai_mode = button
         self._show_step(0)
-
-    def _cli_page(self, page):
-        ttk.Label(page, text="数据安全与授权", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
-        ttk.Label(page, text="资料库和标签保存在本地，DocFinder 不会私自上传。\n"
-                  "使用 AI 时，文件名、正文节选或搜索语句会发送给豆包。\n"
-                  "敏感文件请勿使用 AI。", justify="left").pack(anchor="w", pady=(4, 6))
-        for choice, label in ((True, "同意允许豆包 CLI 读取文件"),
-                              (False, "暂不允许（禁用 AI，仅用本地离线功能）")):
-            ttk.Radiobutton(page, text=label, value=choice, variable=self.consent,
-                            command=self._controls).pack(anchor="w", pady=(0, 3))
-        ttk.Label(page, text="豆包工作 CLI 路径").pack(anchor="w")
-        path = ttk.Frame(page)
-        path.pack(fill="x", pady=(4, 8))
-        self.cli_entry = ttk.Entry(path, textvariable=self.doubao_var)
-        self.cli_entry.pack(side="left", fill="x", expand=True)
-        browse = ttk.Button(path, text="浏览…", command=self._browse)
-        browse.pack(side="left", padx=(6, 0))
-        self.cli_actions.extend((self.cli_entry, browse))
-        buttons = ttk.Frame(page)
-        buttons.pack(fill="x")
-        for label, command in (("一键查找", self._find), ("一键下载安装", self._install),
-                               ("一键登录", self._login), ("检查登录状态", self._check_auth)):
-            button = ttk.Button(buttons, text=label, command=command)
-            button.pack(side="left", padx=(0, 6))
-            self.cli_actions.append(button)
-        ttk.Label(page, textvariable=self.cli_status, wraplength=560).pack(anchor="w", pady=(10, 0))
-
-    def _tray_page(self, page):
-        ttk.Checkbutton(page, text="点 X 最小化到托盘", variable=self.tray_var).pack(anchor="w")
-        ttk.Label(page, text="左键点托盘图标可搜索，右键菜单可打开主界面或退出。").pack(anchor="w", pady=8)
-        buttons = ttk.Frame(page)
-        buttons.pack(fill="x", pady=8)
-        self.registry_buttons = []
-        for label, script in (("一键注册右键菜单", "install_context_menu.ps1"),
-                              ("卸载右键菜单", "uninstall_context_menu.ps1")):
-            button = ttk.Button(buttons, text=label, command=lambda name=script: self._registry(name))
-            button.pack(side="left", padx=(0, 8))
-            self.registry_buttons.append(button)
-        ttk.Label(page, textvariable=self.tray_status, wraplength=480).pack(anchor="w")
-        _tray_settings_controls(page, self)
-        self.shortcut_button = _shortcut_button(page, self)
-        self.shortcut_button.pack(anchor="w", pady=(8, 0))
 
     def _show_step(self, step):
         self.pages[self.step].pack_forget()
         self.step = step
-        self.heading.set(f"{step + 1} / 4 · {self.TITLES[step]}")
+        self.heading.set(f"{step + 1} / 2 · {self.TITLES[step]}")
         self.pages[step].pack(fill="both", expand=True)
-        if step == 0:
-            self.skip.pack(side="right", padx=(8, 0))
-        else:
-            self.skip.pack_forget()
-        if step == 2:
+        if step == 1:
             self._estimate()
         self._controls()
 
     def _controls(self):
         idle = not self.busy
         enabled = self.consent.get()
-        for button in self.cli_actions:
-            button.configure(state="normal" if idle and enabled else "disabled")
+        if enabled:
+            self.offline_button.pack_forget()
+            self.ai_actions.pack(anchor="w", pady=(8, 0))
+        else:
+            self.ai_actions.pack_forget()
+            self.offline_button.pack(anchor="w", pady=12, ipady=6)
+            if self.mode.get() == "B":
+                self.mode.set("A")
         self.ai_mode.configure(state="normal" if enabled else "disabled")
-        if not enabled and self.mode.get() == "B":
-            self.mode.set("A")
-        for button in (*self.registry_buttons, self.skip):
+        for button in (*self.choices, self.setup_button, self.offline_button):
             button.configure(state="normal" if idle else "disabled")
-        self.back.configure(state="normal" if self.step > 0 and idle else "disabled")
-        self.next.configure(text="开始建库" if self.step == 3 else "下一步",
-                            state="normal" if idle and (self.step != 2 or self.workspace.paths()) else "disabled")
-
-    def _skip_ai(self):
-        self.consent.set(False)
-        self._next()
+        self.login_button.configure(state="normal" if idle and self.cli else "disabled")
+        self.back.configure(state="normal" if idle and self.step == 1 else "disabled")
+        self.auth.set("✅ 已登录" if self.logged_in else "尚未登录" if self.cli else "尚未找到豆包 CLI")
+        self.auth_label.configure(foreground="#17683E" if self.logged_in else "#765121")
+        ready = (not enabled or bool(self.cli and self.logged_in)) if self.step == 0 else bool(self.workspace.paths())
+        self.next.configure(text="下一步" if self.step == 0 else "开始建库",
+                            state="normal" if idle and ready else "disabled")
+        self.gate.set("请先完成一键配置并扫码登录豆包。" if self.step == 0 and enabled and not ready else "")
 
     def _next(self):
+        if self.busy:
+            return
         if self.step == 0:
-            cfg = load_config(self.config_path)
-            cfg.update(ai_consent_granted=self.consent.get(), doubao_exe=self.doubao_var.get().strip())
-            if not self._save(cfg):
-                return
-            if self.on_config_changed:
-                self.on_config_changed()
-        if self.step < 3:
-            self._show_step(self.step + 1)
+            if self.consent.get():
+                if self.cli and self.logged_in:
+                    self._advance()
+            elif self.local_done:
+                self._advance()
+            else:
+                self._configure_offline(advance=True)
+            return
+        roots = self.workspace.paths()
+        if not roots:
             return
         if self.db is None:
             owned_message(self, messagebox.showerror, "数据库不可用", "请先恢复数据库连接。")
@@ -344,21 +427,94 @@ class OnboardingWizard(tk.Toplevel):
             front_dialog(self.library)
             return
         cfg = load_config(self.config_path)
-        cfg.update(doubao_exe=self.doubao_var.get().strip(), close_to_tray=self.tray_var.get(),
-                   watch_dirs=self.workspace.paths(), config_version=2)
-        if self.mode.get() == "B" and not cfg["ai_consent_granted"]:
-            self.consent.set(False)
-            self._controls()
-            owned_message(self, messagebox.showinfo, "AI 已关闭", "可在「设置」开启 AI 后使用 AI 粗读。")
-            return
+        cfg["watch_dirs"] = roots
         if not self._save(cfg):
             return
-        if self.on_config_changed:
-            self.on_config_changed()
-        self.library = self.open_library(
-            master=self, roots=cfg["watch_dirs"], mode=self.mode.get(),
-            autostart=True, from_onboarding=True, on_complete=self._complete,
-        )
+        mode = self.mode.get()
+        if mode == "B" and not cfg["ai_consent_granted"]:
+            self.mode.set("A")
+            self.status.set("AI 已关闭，请选择 A 或 C 入库。")
+            return
+        self.library = self.open_library(master=self, roots=roots, mode=mode,
+                                         autostart=True, from_onboarding=True, on_complete=self._complete)
+
+    def _advance(self):
+        cfg = load_config(self.config_path)
+        cfg["ai_consent_granted"] = self.consent.get()
+        if self._save(cfg):
+            if self.on_config_changed:
+                self.on_config_changed()
+            self._show_step(1)
+
+    def _configure_ai(self):
+        if not self.busy and self.consent.get():
+            self.cli = None
+            self.logged_in = False
+            self._configure(include_ai=True)
+
+    def _configure_offline(self, advance=False):
+        if not self.busy and not self.consent.get():
+            self._configure(include_ai=False, advance=advance)
+
+    def _configure(self, *, include_ai, advance=False):
+        configured = load_config(self.config_path).get("doubao_exe")
+        local_done = self.local_done
+
+        def setup():
+            progress = lambda note: self.events.put(("progress", note))
+            if local_done:
+                startup, errors = True, []
+            else:
+                startup, errors = _configure_local_environment(self.app_dir, progress)
+            path = None
+            logged = False
+            if include_ai:
+                try:
+                    path = _find_or_install_cli(configured, progress)
+                    progress("已找到豆包 CLI，正在检查登录状态…")
+                    logged, note = _auth_status(path)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    note = str(exc)
+            else:
+                note = "本地环境配置完成。" if not errors else "部分本地功能未启用，可稍后在设置中重试。"
+            return startup, errors, path, logged, note
+
+        def done(result):
+            startup, errors, path, logged, note = result
+            cfg = load_config(self.config_path)
+            cfg.update(close_to_tray=True, autostart_enabled=startup)
+            if path:
+                cfg["doubao_exe"] = path
+            if not self._save(cfg):
+                self.status.set("配置未保存，请检查程序目录权限后重试。")
+                return
+            self.local_done = not errors
+            if include_ai:
+                self.cli, self.logged_in = path, logged
+            self.status.set("\n".join((note, *errors))[:570])
+            if advance:
+                self._advance()
+
+        self._job(setup, done, "正在配置 DocFinder…")
+
+    def _login(self):
+        if self.busy or not self.cli or not self.consent.get():
+            return
+        exe = self.cli
+        self.logged_in = False
+
+        def login():
+            with tempfile.TemporaryDirectory(prefix="docfinder-login-") as directory:
+                code, detail = _run_png_login(exe, directory, lambda path: self.events.put(("qr", path)))
+            if code:
+                raise RuntimeError(f"扫码登录未完成，请重试。\n{detail}")
+            return _auth_status(exe)
+
+        def done(result):
+            self.logged_in, note = result
+            self.status.set(note)
+
+        self._job(login, done, "正在生成二维码…")
 
     def _complete(self, library):
         cfg = load_config(self.config_path)
@@ -379,10 +535,12 @@ class OnboardingWizard(tk.Toplevel):
         return True
 
     def _close(self):
+        if self.busy:
+            return
         if self.library is not None and self.library.winfo_exists():
             front_dialog(self.library)
-            return
-        self.destroy()
+        else:
+            self.destroy()
 
     def destroy(self):
         self.estimate_stop.set()
@@ -407,28 +565,28 @@ class OnboardingWizard(tk.Toplevel):
 
         def start():
             self.estimate_job = None
+
             def worker():
-                keys = set()
-                for path in iter_work_documents(roots, stop.is_set):
-                    keys.add(_path_key(path))
+                keys = {_path_key(path) for path in iter_work_documents(roots, stop.is_set)}
                 if not stop.is_set():
                     self.events.put(("estimate", (generation, len(keys))))
+
             threading.Thread(target=worker, daemon=True).start()
 
         self.estimate_job = self.after(160, start)
 
-    def _job(self, action, done, status, text):
+    def _job(self, action, done, message):
         self.busy = True
         self._controls()
-        status.set(text)
+        self.status.set(message)
 
         def worker():
             try:
                 value = action()
             except Exception as exc:
-                self.events.put(("finished", (done, status, None, str(exc))))
+                self.events.put(("finished", (done, None, str(exc))))
             else:
-                self.events.put(("finished", (done, status, value, None)))
+                self.events.put(("finished", (done, value, None)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -442,116 +600,38 @@ class OnboardingWizard(tk.Toplevel):
                 generation, count = value
                 if generation == self.estimate_id:
                     self.estimate_status.set(f"预计可扫描 {count:,} 个文档。")
+            elif kind == "progress":
+                self.status.set(value)
             elif kind == "qr":
                 try:
                     os.startfile(value)
-                    self.cli_status.set("二维码已打开，请用豆包 App 扫码。")
+                    self.status.set("二维码已打开，请使用豆包 App 扫码。")
                 except OSError as exc:
-                    self.cli_status.set(f"无法打开二维码（{value}）：{exc}")
+                    self.status.set(f"无法打开二维码：{exc}")
             elif kind == "finished":
-                done, status, result, error = value
+                done, result, error = value
                 self.busy = False
-                self._controls()
                 if error:
-                    status.set(f"操作失败：{error}")
+                    self.status.set(f"操作失败：{error}")
                 else:
                     done(result)
+                self._controls()
         self.poll_job = self.after(80, self._poll)
 
-    def _browse(self):
-        path = filedialog.askopenfilename(parent=self, title="选择豆包工作 CLI",
-                                         filetypes=[("豆包 CLI", "*.exe *.cmd")])
-        if path:
-            self.doubao_var.set(os.path.normpath(path))
-            self._check_auth()
-
-    def _find(self):
-        def done(found):
-            if found:
-                self.doubao_var.set(found)
-                self._check_auth()
-            else:
-                self.cli_status.set("未找到豆包工作 CLI。可以一键下载安装或手动指定路径。")
-
-        self._job(discover_doubao_cli, done, self.cli_status, "正在查找豆包工作 CLI…")
-
-    def _install(self):
-        npm = shutil.which("npm.cmd") or shutil.which("npm")
-        if not npm:
-            webbrowser.open("https://www.doubao.com/")
-            self.cli_status.set("未找到 npm，已请求打开豆包官网。")
-            return
-
-        def install():
-            args, env = _cli_command(npm, "install", "-g", "@bytedance/doubao-cli")
-            result = subprocess.run(args, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=300,
-                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            if result.returncode:
-                raise RuntimeError((result.stderr or result.stdout)[-500:] or f"退出码 {result.returncode}")
-            return discover_doubao_cli()
-
-        def installed(found):
-            if found:
-                self.doubao_var.set(found)
-                self._check_auth()
-            else:
-                self.cli_status.set("安装命令已完成，请浏览选择豆包 CLI 或重新查找。")
-
-        self._job(install, installed, self.cli_status, "正在通过 npm 安装豆包工作 CLI…")
-
-    def _selected_cli(self):
-        value = self.doubao_var.get().strip()
-        path = os.path.normpath(os.path.expandvars(value))
-        if not value or not os.path.isfile(path) or "\\doubao\\application\\doubao.exe" in path.casefold():
-            self.cli_status.set("请选择有效的豆包工作 CLI 程序。")
-            return None
-        return os.path.abspath(path)
-
-    def _check_auth(self):
-        exe = self._selected_cli()
-        if exe:
-            self._job(lambda: _auth_status(exe), self.cli_status.set, self.cli_status, "正在检查豆包登录状态…")
-
-    def _login(self):
-        exe = self._selected_cli()
-        if not exe:
-            return
-
-        def login():
-            with tempfile.TemporaryDirectory(prefix="docfinder-login-") as directory:
-                code, detail = _run_png_login(exe, directory, lambda path: self.events.put(("qr", path)))
-                if code:
-                    raise RuntimeError(f"登录失败（退出码 {code}）：{detail}")
-                return _auth_status(exe)
-
-        self._job(login, self.cli_status.set, self.cli_status, "正在生成二维码…")
-
-    def _registry(self, script):
-        def run():
-            result = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                 os.path.join(self.app_dir, "scripts", script)],
-                capture_output=True, encoding="utf-8", errors="replace", timeout=30,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if result.returncode:
-                raise RuntimeError((result.stderr or result.stdout)[-500:] or f"退出码 {result.returncode}")
-
-        note = "右键菜单已注册。" if script == "install_context_menu.ps1" else "右键菜单已卸载。"
-        self._job(run, lambda _: self.tray_status.set(note), self.tray_status, "正在更新右键菜单…")
 
 
 class SettingsDialog(tk.Toplevel):
     def __init__(self, master, config_path, on_saved=None, *, app_dir=None, on_reread_all=None):
         super().__init__(master)
         self.transient(master)
-        self.title("DocFinder V2.6 · 设置")
-        self.geometry("580x560")
+        self.title("DocFinder V2.7 · 设置")
+        self.geometry("620x610")
         self.resizable(False, False)
-        self.app_dir = app_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.app_dir = app_dir or get_app_dir()
         apply_window_icon(self, self.app_dir)
         self.config_path = config_path
         self.on_saved = on_saved
+        self._registry_job = None
         cfg = load_config(config_path)
         self.consent = tk.BooleanVar(value=cfg["ai_consent_granted"])
         self.cli = tk.StringVar(value=cfg.get("doubao_exe", ""))
@@ -570,9 +650,16 @@ class SettingsDialog(tk.Toplevel):
         _tray_settings_controls(body, self)
         self.shortcut_button = _shortcut_button(body, self)
         self.shortcut_button.pack(anchor="w", pady=(8, 0))
+        registry = ttk.Frame(body)
+        registry.pack(fill="x", pady=(8, 0))
+        self.registry_buttons = []
+        for install, label in ((True, "一键注册右键菜单"), (False, "卸载右键菜单")):
+            button = ttk.Button(registry, text=label, command=lambda mode=install: self._registry(mode))
+            button.pack(side="left", padx=(0, 6))
+            self.registry_buttons.append(button)
         about = ttk.LabelFrame(body, text="关于", padding=8)
         about.pack(fill="x", pady=(10, 0))
-        ttk.Label(about, text="V2.6").pack(anchor="w")
+        ttk.Label(about, text="V2.7").pack(anchor="w")
         ttk.Label(about, text="CXB（Gemini/CodeX共同完成，许愿式编程，使用反馈和软件更新请到GITHUB）",
                   wraplength=520).pack(anchor="w")
         link = tk.Button(about, text="https://github.com/eliopi614/DocFinder", fg="#1559B3", relief="flat",
@@ -580,11 +667,45 @@ class SettingsDialog(tk.Toplevel):
                          command=self._open_github)
         link.pack(anchor="w")
         if on_reread_all is not None:
-            ttk.Button(body, text="按 V2.6 新规则全量重跑精读", command=on_reread_all).pack(
+            ttk.Button(body, text="按 V2.7 新规则全量重跑精读", command=on_reread_all).pack(
                 anchor="w", pady=(8, 0))
         self.save_button = ttk.Button(body, text="保存设置", command=self._save)
         self.save_button.pack(side="bottom", anchor="e", pady=10)
         front_dialog(self)
+
+    def _registry(self, install):
+        result = queue.SimpleQueue()
+        for button in self.registry_buttons:
+            button.configure(state="disabled")
+
+        def worker():
+            try:
+                _configure_context_menu(self.app_dir, install)
+            except Exception as exc:
+                result.put(str(exc))
+            else:
+                result.put("")
+
+        def poll():
+            self._registry_job = None
+            try:
+                error = result.get_nowait()
+            except queue.Empty:
+                self._registry_job = self.after(75, poll)
+                return
+            for button in self.registry_buttons:
+                button.configure(state="normal")
+            notice = "右键菜单已注册。" if install else "右键菜单已卸载。"
+            owned_message(self, messagebox.showerror if error else messagebox.showinfo,
+                          "右键菜单", error or notice)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._registry_job = self.after(75, poll)
+
+    def destroy(self):
+        if self._registry_job is not None:
+            self.after_cancel(self._registry_job)
+        super().destroy()
 
     def _open_github(self):
         if not webbrowser.open("https://github.com/eliopi614/DocFinder"):
@@ -597,7 +718,8 @@ class SettingsDialog(tk.Toplevel):
         try:
             from core.autostart import is_autostart_enabled, set_autostart
 
-            if requested != is_autostart_enabled() and not set_autostart(requested, self.app_dir):
+            registered = is_autostart_enabled(self.app_dir) if requested else is_autostart_enabled()
+            if requested != registered and not set_autostart(requested, self.app_dir):
                 raise OSError("Windows 未能更新当前用户的开机启动设置。")
         except Exception as exc:
             autostart_error = str(exc)

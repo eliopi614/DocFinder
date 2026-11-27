@@ -2,24 +2,34 @@
 # 注册位置：
 #   HKCU:\Software\Classes\*\shell\DocFinderTag          → 文件
 #   HKCU:\Software\Classes\Directory\shell\DocFinderTag  → 文件夹
-# 点击后调用项目根目录下的 Tag-Files.bat "%1"
+# 冻结包直接运行 DocFinder.exe，源码目录沿用 Tag-Files.bat。
+
+param([switch]$PrintCommand)
 
 $ErrorActionPreference = 'Stop'
 
 $ScriptDir   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectRoot = Split-Path -Parent $ScriptDir
+$DocFinder   = Join-Path $ProjectRoot 'DocFinder.exe'
 $TagBat      = Join-Path $ProjectRoot 'Tag-Files.bat'
 
-if (-not (Test-Path -LiteralPath $TagBat)) {
-    Write-Host "找不到 Tag-Files.bat：$TagBat" -ForegroundColor Red
-    Write-Host "请保持 scripts 目录与 Tag-Files.bat 在同一项目根目录下。" -ForegroundColor Yellow
+$MenuText = 'DocFinder 打标签'
+if (Test-Path -LiteralPath $DocFinder -PathType Leaf) {
+    $CommandValue = '"' + $DocFinder + '" --tag "%1"'
+    $IconValue = $DocFinder + ',0'
+} elseif (Test-Path -LiteralPath $TagBat -PathType Leaf) {
+    $CommandValue = '"' + $TagBat + '" "%1"'
+    $IconValue = (Join-Path $env:SystemRoot 'System32\shell32.dll') + ',43'
+} else {
+    Write-Host "找不到 DocFinder.exe 或 Tag-Files.bat：$ProjectRoot" -ForegroundColor Red
     exit 1
 }
 
-$MenuText     = 'DocFinder 打标签'
-$CommandValue = '"' + $TagBat + '" "%1"'
-$IconValue    = Join-Path $env:SystemRoot 'System32\shell32.dll'
-$IconValue    = $IconValue + ',43'
+if ($PrintCommand) {
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    [Console]::WriteLine($CommandValue)
+    exit 0
+}
 
 function Register-DocFinderMenu {
     param([string]$BasePath)
