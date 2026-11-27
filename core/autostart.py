@@ -29,11 +29,17 @@ def _pythonw_executable() -> str:
 
 def startup_target(app_dir: str) -> tuple[str, str]:
     """Return the executable and its quoted Windows arguments."""
+    from .config import get_install_dir
+
     root = os.path.abspath(app_dir)
-    packaged = os.path.join(root, "DocFinder.exe")
-    if getattr(sys, "frozen", False) or os.path.isfile(packaged):
-        return packaged, ""
-    return _pythonw_executable(), f'"{os.path.join(root, "main.py")}"'
+    install_root = get_install_dir(root)
+    for base in (install_root, root):
+        packaged = os.path.join(base, "DocFinder.exe")
+        if getattr(sys, "frozen", False) or os.path.isfile(packaged):
+            return packaged, ""
+    bundled_pyw = os.path.join(install_root, "runtime", "python", "pythonw.exe")
+    pyw = bundled_pyw if os.path.isfile(bundled_pyw) else _pythonw_executable()
+    return pyw, f'"{os.path.join(root, "main.py")}"'
 
 
 def _startup_command(app_dir: str) -> str:

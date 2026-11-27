@@ -89,7 +89,9 @@ class V26Tests(unittest.TestCase):
         cli.assert_not_called()
         with patch("core.library.direct_read_document", side_effect=DocumentReadError("unreadable")) as cli:
             ai_tag_documents(self.db, [scanned], None, force=True, ai_level="direct")
-        cli.assert_called_once_with(str(scanned), None)
+        cli.assert_called_once()
+        self.assertEqual(cli.call_args.args, (str(scanned), None))
+        self.assertIsNone(cli.call_args.kwargs.get("session_id"))
         self.assertEqual(self.db.get_item(scanned)["ai_level"], "read_failed")
         self.assertEqual(self.db.get_item(blank)["summary"], "")
         self.assertEqual(self.db.get_item(blank)["manual_tags"], ["preserved"])

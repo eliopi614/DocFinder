@@ -1,70 +1,82 @@
-"""DocFinder Tk search window and native Windows tray."""
+"""DocFinder V3.0 main window and native Windows tray (handbook 4.1 / 4.6 / 4.7)."""
 
 from __future__ import annotations
 
+from collections import deque
+from datetime import datetime
 import os
 import queue
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
-from datetime import datetime
 from tkinter import messagebox, ttk
-from tkinter.scrolledtext import ScrolledText
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
+import webbrowser
 
-from core.ai_client import DoubaoError, RATE_LIMIT_MESSAGE
-from core.file_removal import remove_selected
-from core.config import ai_allowed, get_app_dir, load_config
-from core.quota import QuotaTracker
+from core.ai_client import DEFAULT_DOUBAO_EXE, DoubaoError, RATE_LIMIT_MESSAGE
+from core.config import ai_allowed, get_app_dir, get_data_dir, load_config, save_config
 from core.db import _path_key
+from core.file_removal import remove_selected
+from core.quota import QuotaTracker
+from ui import copy_text as copy
 from ui.app_icon import apply_window_icon
+from ui.delete_dialog import DeleteConfirmDialog, DeleteDecision
 from ui.dialog_focus import owned_message, refocus
-from ui.library_dialog import LibraryDialog, TYPE_LABELS, front_dialog
-from ui.task_feedback import TaskFeedback
-from ui.hover_tooltip import HoverTooltip
-
-_BG = "#F3F5F9"
-_CARD = "#FFFFFF"
-_BORDER = "#E4E8EF"
-_TEXT = "#1F2430"
-_MUTED = "#7B8294"
-_ACCENT = "#2563EB"
-_ACCENT_HOVER = "#1D4ED8"
-_ROW_ALT = "#F8FAFD"
-_SELECT = "#DBE6FB"
-_DANGER = "#B91C1C"
-_SUCCESS = "#15803D"
-_WARNING = "#9A490A"
-
-_FONT = ("Microsoft YaHei UI", 10)
-_FONT_SM = ("Microsoft YaHei UI", 9)
-_FONT_TITLE = ("Microsoft YaHei UI", 14, "bold")
-_FONT_ENTRY = ("Microsoft YaHei UI", 12)
-
-_CREDITS_NOTICE = ("该活动仅支持在豆包电脑版手动领取。DocFinder 的豆包 CLI 与豆包电脑版共用额度，"
-                   "日常使用 DocFinder 无需打开豆包电脑版。")
-_AI_NAMES = {"coarse": "AI 粗读", "fine": "AI 精读", "direct": "AI 直读"}
-_DISCLAIMER = (
-    "① 本地存储，无私自上传。AI 会将文件名、正文或搜索语句交给豆包 CLI"
-    "（DeepSeek V4.1 Flash，速度快、额度省，暂不支持换模型），敏感文件请勿使用 AI。\n"
-    "② 在工作区内移动目录后可同步保留标签和摘要；修改文件内容后不会自动重读，"
-    "可右键「查看/修改文件信息」手动修改。\n"
-    "③ 连续提交过多文件可能触发豆包风控。建议每次精读 ≤ 500 个文件，多次精读间隔一段时间。"
+from ui.kit.date_picker import DfDateRangePicker
+from ui.kit.dialogs import DfConfirmSheet
+from ui.kit.dpi import center_window, set_window_size, sync_scale
+from ui.kit.feedback import DfBanner, DfEmptyState, DfToast
+from ui.kit.style import apply_v3_style
+from ui.kit.table import DfTable, TableRow, flat_menu
+from ui.kit.widgets import (
+    DfButton,
+    DfCard,
+    DfChip,
+    DfHelpTip,
+    DfSearchBox,
+    DfSegmented,
 )
-
-_CATEGORY_LABELS = [("all", "全部"), *(
-    (key, TYPE_LABELS[key]) for key in ("word", "excel", "ppt", "pdf", "other")
-)]
-_CATEGORY_TEXT = dict(_CATEGORY_LABELS)
-_STATE_LABELS = (
-    ("all", "全部状态"), ("none", "未总结"), ("coarse", "仅粗读"),
-    ("fine", "已精读"), ("read_failed", "读取失败"), ("empty", "空文档"), ("manual", "有手动标签"),
+from ui.library_dialog import LibraryDialog, front_dialog
+from ui.main_window.ai_confirm import (
+    AIConfirmDialog,
+    AIPrivacyDialog,
+    CheckedListDialog,
 )
+from ui.main_window.detail_panel import DetailPanel, _format_size
+from ui.task_center import TaskCenterDrawer
+from ui.theme import COLORS as C, S, SIZES, SPACE, STATUS_PILLS, font_tuple
+from ui.viewmodels.ai_planner import AIPlan, build_ai_plan
+from ui.viewmodels.failure_vm import (
+    CAT_READ_FAILED,
+    FailureItem,
+    classify_failure,
+)
+from ui.viewmodels.selection import SelectionViewModel, VISIBLE_LIMIT
+from ui.viewmodels.status_map import (
+    format_display_name,
+    map_file_status,
+    resolve_doc_type_family,
+)
+from ui.viewmodels.task_vm import TaskCenterViewModel, TaskRecord, TaskState
+
+_CREDITS_NOTICE = copy.CREDITS_NOTICE
+_AI_NAMES = {
+    "coarse": copy.AI_FAST_NAME,
+    "fine": copy.AI_FINE_NAME,
+    "direct": copy.AI_DEEP_NAME,
+}
+_TYPE_TEXT = dict(copy.TYPE_CHIPS)
+_STATUS_CODES = [code for code, _label in copy.FILTER_STATUS_OPTIONS]
+_STATUS_LABELS = [label for _code, label in copy.FILTER_STATUS_OPTIONS]
+_SORT_CODES = [code for code, _label in copy.SORT_OPTIONS]
+_SORT_LABELS = [label for _code, label in copy.SORT_OPTIONS]
+_GITHUB_URL = "https://github.com/eliopi614/DocFinder"
 
 
 def _default_db_path() -> str:
-    return os.path.join(get_app_dir(), "data", "docfinder.db")
+    return os.path.join(get_data_dir(), "docfinder.db")
 
 
 def _as_list(value) -> List[str]:
@@ -77,108 +89,68 @@ def _as_list(value) -> List[str]:
     return [str(value)]
 
 
-class FileDetails(tk.Frame):
-    def __init__(self, master, actions, copy_actions):
-        super().__init__(master, bg=_CARD, highlightbackground=_BORDER, highlightthickness=1,
-                         width=320)
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(6, weight=1)
-        self.name = tk.Label(self, bg=_CARD, fg=_TEXT, font=_FONT, justify="left", anchor="w")
-        self.name.grid(sticky="ew", padx=10, pady=(8, 3))
-        self.badge = tk.Label(self, bg=_SELECT, fg=_TEXT, font=_FONT_SM, padx=5)
-        self.badge.grid(sticky="w", padx=10)
-        controls = tk.Frame(self, bg=_CARD)
-        controls.grid(sticky="ew", padx=10, pady=6)
-        self.buttons = []
-        for caption, action in actions:
-            button = ttk.Button(controls, text=caption, command=action)
-            button.pack(side="left", padx=(0, 4))
-            self.buttons.append(button)
-        self.tags = self._text_section("标签", 3, 3)
-        self.summary = self._text_section("AI 摘要", 5, 3)
-        self.path = self._text_section("文件路径", 7, 2)
-        self.copies = tk.Frame(self, bg=_CARD)
-        header = tk.Frame(self.copies, bg=_CARD)
-        header.pack(fill="x")
-        ttk.Label(header, text="同内容副本").pack(side="left")
-        for text, action in copy_actions:
-            ttk.Button(header, text=text, command=lambda fn=action: self._copy_action(fn)).pack(side="right")
-        table = tk.Frame(self.copies, bg=_CARD)
-        table.pack(fill="both", expand=True)
-        self.copy_list = tk.Listbox(table, height=3, width=1, exportselection=False)
-        xscroll = ttk.Scrollbar(table, orient="horizontal", command=self.copy_list.xview)
-        yscroll = ttk.Scrollbar(table, command=self.copy_list.yview)
-        self.copy_list.configure(xscrollcommand=xscroll.set, yscrollcommand=yscroll.set)
-        xscroll.pack(side="bottom", fill="x")
-        yscroll.pack(side="right", fill="y")
-        self.copy_list.pack(fill="both", expand=True)
-        self.copies.grid(row=9, sticky="ew", padx=10, pady=(0, 4))
-        self.bind("<Configure>", lambda event: self.name.configure(wraplength=max(80, event.width - 22)))
-        self.show(None)
+def _format_short_mtime(mtime: float) -> str:
+    if not mtime:
+        return "—"
+    try:
+        dt = datetime.fromtimestamp(float(mtime))
+    except (OSError, ValueError, OverflowError):
+        return "—"
+    if dt.year == datetime.now().year:
+        return dt.strftime("%m-%d")
+    return dt.strftime("%Y-%m-%d")
 
-    def _text_section(self, label, row, height):
-        tk.Label(self, text=label, bg=_CARD, fg=_MUTED, font=_FONT_SM).grid(
-            row=row, sticky="w", padx=10)
-        widget = ScrolledText(self, height=height, width=1, wrap="word", bg=_CARD, fg=_TEXT,
-                              relief="flat", font=_FONT_SM, padx=3, pady=2)
-        widget.configure(state="disabled")
-        widget.grid(row=row + 1, sticky="nsew", padx=10, pady=(1, 3))
-        return widget
 
-    def _copy_action(self, action):
-        selected = self.copy_list.curselection()
-        if selected:
-            action(row={"path": self.copy_list.get(selected[0])})
+class _TaskFeedbackBridge:
+    """Lightweight compatibility bridge syncing progress/logs into TaskCenterViewModel."""
 
-    def show(self, item, badge="", copies=()):
-        copies = tuple(copies)
-        if tuple(self.copy_list.get(0, "end")) != copies:
-            self.copy_list.delete(0, "end")
-            for path in copies:
-                self.copy_list.insert("end", path)
-            if copies:
-                self.copy_list.selection_set(0)
-        if copies:
-            self.copies.grid()
-        else:
-            self.copies.grid_remove()
-        self.name.configure(text=item["name"] if item else "选择文件查看详情")
-        self.badge.configure(text=badge)
-        if item:
-            self.badge.grid()
-        else:
-            self.badge.grid_remove()
-        for button in self.buttons:
-            button.configure(state="normal" if item else "disabled")
-        fields = ("", "", "")
-        if item:
-            tags = "\n".join(f"{label}：{' · '.join(item[field]) or '—'}" for label, field in
-                             (("手动标签", "manual_tags"), ("AI 标签", "ai_tags")))
-            fields = (tags, item["summary"] or "暂无 AI 摘要", item["path"])
-        for widget, value in zip((self.tags, self.summary, self.path), fields):
-            if widget.get("1.0", "end-1c") == value:
-                continue
-            widget.configure(state="normal")
-            widget.delete("1.0", "end")
-            widget.insert("1.0", value)
-            widget.configure(state="disabled")
+    def __init__(self, task_vm: TaskCenterViewModel):
+        self._vm = task_vm
+        self.progress_state = (0, 0, 0, 0, copy.BATCH_UNIT)
+        self.skipped = 0
+
+    def begin(self, message: str) -> None:
+        self.skipped = 0
+        self.progress_state = (0, 0, 0, 0, copy.BATCH_UNIT)
+        self.write(message)
+
+    def set_grouped(self, skipped: int) -> None:
+        self.skipped = int(skipped or 0)
+
+    def set_progress(self, done: int, total: int, part: int = 0, parts: int = 0, unit: str = copy.BATCH_UNIT) -> None:
+        self.progress_state = (done, total, part, parts, unit)
+
+    def finish(self) -> None:
+        pass
+
+    def write(self, message: str) -> None:
+        self.write_many((message,))
+
+    def write_many(self, messages: Iterable[str]) -> None:
+        stamp = datetime.now().strftime("%H:%M:%S")
+        for msg in messages:
+            cleaned = str(msg).replace("\n", " · ")[:1200]
+            self._vm.append_log(f"[{stamp}] {cleaned}")
 
 
 class DocFinderApp:
-    """搜索主窗口 + 托盘。"""
+    """DocFinder V3.0 main search window + native Windows tray."""
 
-    def __init__(self, db_path: Optional[str] = None, *, show_requested=None) -> None:
+    def __init__(self, db_path: Optional[str] = None, *, show_requested=None, quit_requested=None) -> None:
         self.db_path = db_path or _default_db_path()
         self.db = None
         self._db_error = ""
         self.quota = QuotaTracker(os.path.join(os.path.dirname(self._config_path()), "ai_stats.json"))
+
         self._search_job = None
         self._onboarding_job = None
         self._quit_job = None
         self._ai_busy = False
         self._tray_icon = None
         self._tray_ready = False
+
         self._rows: Dict[str, dict] = {}
+        self._matched_rows: Dict[str, dict] = {}
         self._syncing = False
         self._removing = False
         self._remove_dialog = None
@@ -186,28 +158,81 @@ class DocFinderApp:
         self._settings_win = None
         self._library_win = None
         self._tag_dialog_busy = False
-        self._tag_stop = None
-        self._tag_level = None
-        self._checked = {}
-        self._fully_checked_context = None
-        self._ai_reading = set()
-        self._ai_failed = set()
-        self._events = queue.SimpleQueue()
+        self._tag_stop: threading.Event | None = None
+        self._tag_level: str | None = None
+        self._active_task_id: str | None = None
+        self._pending_task_queue: deque[tuple[str, tuple[str, ...], str]] = deque()
+
+        self._ai_reading: set[str] = set()
+        self._ai_failed: set[str] = set()
+        self._ai_rate_limited: set[str] = set()
+        self._last_failed_mode: dict[str, str] = {}
+        self._last_failure_reason: dict[str, str] = {}
+
+        self._pending_row_refreshes: Dict[str, str] = {}
+        self._pending_overview_refresh = False
+        self._pending_results_refresh = False
+        self._pending_progress_state = None
+        self._last_ui_flush = 0.0
+        self._closed = False
+        self._events: queue.SimpleQueue = queue.SimpleQueue()
+        self._ai_event_slots = threading.BoundedSemaphore(256)
+        self._pending_ai_logs: deque[str] = deque(maxlen=60)
+        self._tray_quit_requested = threading.Event()
         self._show_requested = show_requested
+        self._quit_requested = quit_requested
         self._data_version = None
+
         self._date_from = ""
         self._date_to = ""
+        self._search_mode = 0  # 0 = local, 1 = AI
+        self._last_ai_query = ""
+        self._active_ai_search = False
+        self._ai_preferred_category = ""
+        self._fallback_or_active = False
+        self._filter_wrapped = False
+        self._total_library_count = 0
+        self._ai_enabled = False
+        self._ai_engine_ready = False
+        self._hover_folder = ""
 
+        # Pure-logic ViewModels
+        self.selection_vm = SelectionViewModel(visible_limit=VISIBLE_LIMIT)
+        self.task_vm = TaskCenterViewModel()
+        self.feedback = _TaskFeedbackBridge(self.task_vm)
+        self._checked: dict[str, str] = {}
+
+        # Load persisted preferences
+        cfg = load_config(self._config_path())
+        self._detail_width = S(cfg.get("detail_panel_width", SIZES["detail.width"]))
+        self._extra_columns = tuple(cfg.get("extra_columns", []))
+        self._narrow: bool | None = None
+        self._detail_expanded = True
+        self._drawer_open = False
+
+        # Tk root initialization
         self.root = tk.Tk()
-        self.root.title("DocFinder V2.7 · AI 文档搜索")
-        self.root.configure(bg=_BG)
-        self.root.geometry("1180x720")
-        self.root.minsize(960, 620)
+        sync_scale(self.root)
+        apply_v3_style(self.root)
+        self.root.title(copy.MAIN_WINDOW_TITLE)
+        self.root.configure(bg=C["bg.page"])
+        set_window_size(
+            self.root,
+            SIZES["window.width"],
+            SIZES["window.height"],
+            minimum=(SIZES["window.minWidth"], SIZES["window.minHeight"]),
+        )
+
+        self.tags_and_name_only = tk.BooleanVar(master=self.root, value=bool(cfg.get("search_only_name_tags", True)))
+        self.category_var = tk.StringVar(master=self.root, value="all")
+        self.state_filter = tk.StringVar(master=self.root, value="all")
+        self.sort_var = tk.StringVar(master=self.root, value="mtime_desc")
+        self.status_var = tk.StringVar(master=self.root, value=copy.MAIN_READY)
 
         self.icon_path = self._set_app_icon()
-        self._init_style()
         self._load_db()
         self._build_ui()
+        self._bind_shortcuts()
         self._refresh_overview()
         self._setup_tray()
         self._maybe_open_onboarding()
@@ -216,49 +241,18 @@ class DocFinderApp:
         self._version_job = self.root.after(1500, self._poll_data_version)
         self._event_job = self.root.after(80, self._poll_events)
 
-    # ------------------------------------------------------------------ #
-    # 初始化
-    # ------------------------------------------------------------------ #
+    # ------------------------------------------------------------------
+    # Config & persistence helpers
+    # ------------------------------------------------------------------
     def _set_app_icon(self):
         return apply_window_icon(self.root, self._app_dir())
-
-    def _init_style(self) -> None:
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        style.configure(
-            "Results.Treeview",
-            background=_CARD,
-            fieldbackground=_CARD,
-            foreground=_TEXT,
-            font=_FONT_SM,
-            rowheight=26,
-            borderwidth=0,
-        )
-        style.configure(
-            "Results.Treeview.Heading",
-            background="#EEF2F8",
-            foreground="#4A5163",
-            font=_FONT_SM,
-            relief="flat",
-            borderwidth=0,
-            padding=(6, 6),
-        )
-        style.map(
-            "Results.Treeview",
-            background=[("selected", _SELECT)],
-            foreground=[("selected", _TEXT)],
-        )
-        style.layout("Results.Treeview", [("Results.Treeview.treearea", {"sticky": "nswe"})])
 
     def _load_db(self) -> None:
         try:
             from core.db import DocFinderDB
 
             self.db = DocFinderDB(self.db_path)
-        except Exception as exc:  # core 尚未就绪时给出提示而不是崩溃
+        except Exception as exc:
             self.db = None
             self._db_error = str(exc)
 
@@ -266,8 +260,532 @@ class DocFinderApp:
         return get_app_dir()
 
     def _config_path(self) -> str:
-        return os.path.join(self._app_dir(), "data", "config.json")
+        if self.db_path:
+            return os.path.join(os.path.dirname(os.path.abspath(self.db_path)), "config.json")
+        return os.path.join(get_data_dir(self._app_dir()), "config.json")
 
+    def _update_config(self, **updates) -> None:
+        try:
+            cfg = load_config(self._config_path())
+            cfg.update(updates)
+            save_config(self._config_path(), cfg)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # UI construction (handbook 4.1)
+    # ------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        self._build_top_bar()
+        self._build_filter_bar()
+        self._build_status_bar()
+        self._build_task_drawer()
+        self._build_body()
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.bind("<Configure>", self._on_root_resize)
+
+        if self.db is None:
+            self._set_status(
+                copy.DATABASE_NOT_READY.format(count=self._db_error or copy.DATABASE_MODULE_UNAVAILABLE),
+                error=True,
+            )
+
+    def _build_top_bar(self) -> None:
+        deck = tk.Frame(self.root, bg=C["bg.surface"], bd=0)
+        deck.pack(fill="x")
+
+        row = tk.Frame(deck, bg=C["bg.surface"], bd=0)
+        row.pack(fill="x", padx=S(SPACE["l"]), pady=(S(SPACE["m"]), 0))
+
+        self.mode_segmented = DfSegmented(row, self._on_search_mode_change)
+        self.mode_segmented.pack(side="left", padx=(0, S(SPACE["s"])))
+
+        # Right navigation (4 ghost buttons: Tasks, Library, Settings, More)
+        nav = tk.Frame(row, bg=C["bg.surface"], bd=0)
+        nav.pack(side="right", padx=(S(SPACE["m"]), 0))
+
+        self.tasks_nav_btn = DfButton(
+            nav, copy.NAV_TASKS, self._toggle_task_drawer,
+            variant="ghost", size="sm", background=C["bg.surface"],
+        )
+        self.tasks_nav_btn.pack(side="left", padx=(S(SPACE["xs"]), 0))
+
+        self.library_nav_btn = DfButton(
+            nav, copy.NAV_LIBRARY, self._open_library,
+            icon="folder", variant="ghost", size="sm", background=C["bg.surface"],
+        )
+        self.library_nav_btn.pack(side="left", padx=(S(SPACE["xs"]), 0))
+
+        self.settings_nav_btn = DfButton(
+            nav, copy.NAV_SETTINGS, self._open_settings,
+            icon="settings", variant="ghost", size="sm", background=C["bg.surface"],
+        )
+        self.settings_nav_btn.pack(side="left", padx=(S(SPACE["xs"]), 0))
+
+        self.more_nav_btn = DfButton(
+            nav, copy.NAV_MORE, self._open_more_menu,
+            variant="ghost", size="md", min_width=32, padding=SPACE["xs"],
+            background=C["bg.surface"],
+        )
+        self.more_nav_btn.pack(side="left", padx=(S(SPACE["xs"]), 0))
+
+        # Search box
+        self.search_box = DfSearchBox(
+            row,
+            copy.SEARCH_PLACEHOLDER_LOCAL,
+            on_change=self._on_query_change,
+            on_submit=self._on_search_submit,
+        )
+        self.search_box.pack(side="left", fill="x", expand=True)
+        self.search_var = self.search_box.value
+        self.search_entry = self.search_box.entry
+
+        # Secondary option row under search box
+        self.search_subrow = tk.Frame(deck, bg=C["bg.surface"], bd=0)
+        self.search_subrow.pack(fill="x", padx=S(SPACE["l"]), pady=(S(5), S(SPACE["s"])))
+
+        self.local_opts_frame = tk.Frame(self.search_subrow, bg=C["bg.surface"], bd=0)
+        self.local_opts_frame.pack(fill="x")
+        self.only_check = ttk.Checkbutton(
+            self.local_opts_frame,
+            variable=self.tags_and_name_only,
+            text="",
+            style="Df.TCheckbutton",
+            command=self._on_only_name_tags_toggle,
+        )
+        self.only_check.pack(side="left")
+        only_lbl = tk.Label(
+            self.local_opts_frame, text=copy.SEARCH_ONLY_NAME_TAGS,
+            bg=C["bg.surface"], fg=C["text.primary"], font=font_tuple("body"),
+            cursor="hand2", bd=0,
+        )
+        only_lbl.pack(side="left", padx=(S(4), 0))
+        only_lbl.bind("<Button-1>", lambda _e: self.only_check.invoke())
+        self.only_tip = DfHelpTip(self.local_opts_frame, "only_name_tags")
+        self.only_tip.pack(side="left", padx=(S(SPACE["s"]), 0))
+
+        # AI search feedback / privacy hint strip (packed dynamically in AI search mode)
+        self.ai_search_strip = tk.Frame(self.search_subrow, bg=C["bg.surface"], bd=0)
+        # Local zero-result OR fallback hint strip (packed dynamically in local mode)
+        self.local_fallback_strip = tk.Frame(self.search_subrow, bg=C["bg.surface"], bd=0)
+
+        tk.Frame(deck, bg=C["border.default"], height=S(1)).pack(fill="x")
+
+    def _build_filter_bar(self) -> None:
+        deck = tk.Frame(self.root, bg=C["bg.surface"], bd=0)
+        deck.pack(fill="x")
+        self._filter_deck = deck
+
+        self._filter_row1 = tk.Frame(deck, bg=C["bg.surface"], bd=0)
+        self._filter_row1.pack(fill="x", padx=S(SPACE["l"]), pady=S(SPACE["s"]))
+
+        self._filter_row2 = tk.Frame(deck, bg=C["bg.surface"], bd=0)
+
+        # Left group: file type chips
+        self._type_group = tk.Frame(self._filter_row1, bg=C["bg.surface"], bd=0)
+        self._type_group.pack(side="left")
+        self.type_chips: dict[str, DfChip] = {}
+        for kind, text in copy.TYPE_CHIPS:
+            chip = DfChip(self._type_group, text, lambda k=kind: self._pick_type(k), selected=(kind == "all"))
+            chip.pack(side="left", padx=(0, S(SPACE["xs"])))
+            self.type_chips[kind] = chip
+
+        # Trailing edge: explicit refresh button + result count (packed right-to-left)
+        self._result_group = tk.Frame(self._filter_row1, bg=C["bg.surface"], bd=0)
+        self._result_group.pack(side="right", padx=(S(SPACE["s"]), 0))
+        self.result_count_label = tk.Label(
+            self._result_group, text=copy.RESULT_COUNT_EXACT_FMT.format(total=0),
+            bg=C["bg.surface"], fg=C["text.secondary"], font=font_tuple("caption"), bd=0,
+        )
+        self.result_count_label.pack(side="right")
+        self.refresh_btn = DfButton(
+            self._result_group, copy.FILTER_REFRESH_BTN, self._sync_clicked,
+            variant="ghost", size="sm", padding=SPACE["xs"], background=C["bg.surface"],
+        )
+        self.refresh_btn.pack(side="right", padx=(0, S(SPACE["s"])))
+
+        # Middle controls group: status + sort + dual date-range picker (parent is deck so it can pack into row1 or row2)
+        self._controls_group = tk.Frame(deck, bg=C["bg.surface"], bd=0)
+        self._controls_group.pack(in_=self._filter_row1, side="left", padx=(S(SPACE["s"]), 0))
+
+        # Status filter combobox
+        tk.Label(
+            self._controls_group, text=copy.FILTER_STATUS_LABEL, bg=C["bg.surface"], fg=C["text.secondary"],
+            font=font_tuple("caption"), bd=0,
+        ).pack(side="left", padx=(0, S(SPACE["xs"])))
+        self.status_combo = ttk.Combobox(
+            self._controls_group, state="readonly", style="Df.TCombobox",
+            values=_STATUS_LABELS,
+            width=max(len(t) for t in _STATUS_LABELS) + 2,
+        )
+        self.status_combo.current(0)
+        self.status_combo.pack(side="left")
+        self.status_combo.bind("<<ComboboxSelected>>", self._on_status_combo_selected)
+        self.state_filter.trace_add("write", self._sync_status_combo_from_var)
+
+        # Sort combobox
+        tk.Label(
+            self._controls_group, text=copy.SORT_LABEL, bg=C["bg.surface"], fg=C["text.secondary"],
+            font=font_tuple("caption"), bd=0,
+        ).pack(side="left", padx=(S(SPACE["s"]), S(SPACE["xs"])))
+        self.sort_combo = ttk.Combobox(
+            self._controls_group, state="readonly", style="Df.TCombobox",
+            values=_SORT_LABELS,
+            width=max(len(t) for t in _SORT_LABELS) + 4,
+        )
+        self.sort_combo.current(0)
+        self.sort_combo.pack(side="left")
+        self.sort_combo.bind("<<ComboboxSelected>>", self._on_sort_combo_selected)
+
+        # Dual date-range picker right after sort combobox
+        self.date_picker = DfDateRangePicker(
+            self._controls_group,
+            on_change=self._on_date_range_change,
+            background=C["bg.surface"],
+        )
+        self.date_picker.pack(side="left", padx=(S(SPACE["s"]), 0))
+
+        tk.Frame(deck, bg=C["border.default"], height=S(1)).pack(fill="x")
+
+    def _build_status_bar(self) -> None:
+        self.status_bar = tk.Frame(self.root, bg=C["bg.surface"], height=S(SIZES["statusbar.height"]), bd=0)
+        self.status_bar.pack(side="bottom", fill="x")
+        self.status_bar.pack_propagate(False)
+        tk.Frame(self.root, bg=C["border.default"], height=S(1)).pack(side="bottom", fill="x")
+
+        # Segment 1: Library total (temporarily shows hovered folder path)
+        self.index_status = tk.Label(
+            self.status_bar, text=copy.STATUSBAR_LIBRARY_FMT.format(total=0),
+            bg=C["bg.surface"], fg=C["text.secondary"], font=font_tuple("caption"), bd=0,
+        )
+        self.index_status.pack(side="left", padx=S(SPACE["l"]))
+        tk.Frame(self.status_bar, bg=C["border.default"], width=S(1)).pack(side="left", fill="y", pady=S(SPACE["xs"]))
+
+        # Segment 2: Doubao AI status
+        self.ai_status_label = tk.Label(
+            self.status_bar, text=copy.STATUSBAR_AI_DISABLED,
+            bg=C["bg.surface"], fg=C["text.secondary"], font=font_tuple("caption"),
+            cursor="hand2", bd=0,
+        )
+        self.ai_status_label.pack(side="left", padx=S(SPACE["m"]))
+        self.ai_status_label.bind("<Button-1>", lambda _e: self._open_settings())
+        tk.Frame(self.status_bar, bg=C["border.default"], width=S(1)).pack(side="left", fill="y", pady=S(SPACE["xs"]))
+
+        # Segment 3: Local quota calls today
+        self.quota_button = DfButton(
+            self.status_bar, copy.STATUSBAR_QUOTA_FMT.format(count=0), self._open_credits,
+            variant="link", size="sm", background=C["bg.surface"],
+        )
+        self.quota_button.pack(side="left", padx=S(SPACE["s"]))
+
+        # Segment 4: Task pill on the right
+        task_seg = tk.Frame(self.status_bar, bg=C["bg.surface"], bd=0)
+        task_seg.pack(side="right", padx=(0, S(SPACE["l"])))
+        tk.Frame(task_seg, bg=C["border.default"], width=S(1)).pack(side="left", fill="y", pady=S(SPACE["xs"]))
+        self.task_pill_label = tk.Label(
+            task_seg, text=copy.STATUSBAR_TASK_IDLE,
+            bg=C["bg.surface"], fg=C["text.secondary"], font=font_tuple("caption"),
+            cursor="hand2", bd=0,
+        )
+        self.task_pill_label.pack(side="left", padx=(S(SPACE["s"]), S(SPACE["xs"])))
+        self.task_pill_label.bind("<Button-1>", lambda _e: self._toggle_task_drawer())
+        self.task_pill_view = DfButton(
+            task_seg, copy.STATUSBAR_VIEW, self._open_task_drawer,
+            variant="link", size="sm", background=C["bg.surface"],
+        )
+        self.task_pill_view.pack(side="left")
+
+    def _build_task_drawer(self) -> None:
+        self.task_drawer = TaskCenterDrawer(
+            self.root,
+            self.task_vm,
+            on_collapse=self._close_task_drawer,
+            on_stop_task=self._stop_active_task,
+            on_resume_task=self._resume_task,
+            on_view_result=self._view_task_result,
+            on_deep_read=lambda paths: self._start_ai_flow("direct", paths=paths),
+            on_retry_ai=self._retry_failed_ai_items,
+            on_manual_tag=lambda paths: self._open_tag_dialog_for(paths),
+            on_open_file=self._open_path,
+            on_locate_file=self._reveal_path,
+            on_filter_empty=self._filter_to_empty,
+            on_retry_recycle=lambda paths: self._open_delete_dialog(paths),
+            on_remove_missing=self._remove_missing_from_library,
+            on_open_credits=self._open_credits,
+            on_open_log_folder=self._open_data_folder,
+            on_toast=self._show_toast,
+        )
+
+    def _build_body(self) -> None:
+        self.body_area = tk.Frame(self.root, bg=C["bg.page"], bd=0)
+        self.body_area.pack(fill="both", expand=True, padx=S(SPACE["l"]), pady=S(SPACE["m"]))
+
+        self.pane = ttk.Panedwindow(self.body_area, orient="horizontal", style="Df.TPanedwindow")
+        self.pane.pack(fill="both", expand=True)
+        self.pane.bind("<Configure>", lambda _e: self._position_sash())
+        self.pane.bind("<ButtonRelease-1>", self._save_sash)
+
+        # Left side: table + empty state + sticky bottom batch bar
+        self.left_pane = tk.Frame(self.pane, bg=C["bg.page"], bd=0)
+        self.pane.add(self.left_pane, weight=1)
+
+        self.batch_bar = DfCard(self.left_pane, height=S(SIZES["batchbar.height"]))
+        self.batch_bar.pack_propagate(False)
+
+        self.list_host = tk.Frame(self.left_pane, bg=C["bg.page"], bd=0)
+        self.list_host.pack(fill="both", expand=True)
+
+        self.table = DfTable(
+            self.list_host,
+            on_view=self._on_table_view,
+            on_check=self._on_table_check,
+            on_open=self._on_table_open,
+            on_context=self._on_table_context,
+            on_hover=self._on_table_hover,
+            on_check_menu=self._on_check_menu_action,
+            on_columns_change=self._on_extra_columns_changed,
+            extra_columns=self._extra_columns,
+        )
+        self.table.pack(fill="both", expand=True)
+        self.tree = self.table.tree
+
+        self.empty_host = DfCard(self.list_host)
+
+        # Right side: fixed right_host inside Panedwindow (prevents left_pane collapse on toggle)
+        self.right_host = tk.Frame(self.pane, bg=C["bg.page"], bd=0)
+        self.pane.add(self.right_host, weight=0)
+
+        self.details = DetailPanel(
+            self.right_host,
+            on_collapse=self._toggle_detail,
+            on_open=self._open_path,
+            on_open_folder=self._reveal_path,
+            on_copy_path=self._copy_path,
+            on_edit_tags=lambda p: self._open_tag_dialog_for((p,)),
+            on_ai_action=lambda mode, p: self._start_ai_flow(mode, paths=(p,)),
+            on_open_tasks=lambda: self._open_task_drawer(tab="progress"),
+            on_open_credits=self._open_credits,
+            on_ai_disabled_click=self._show_ai_disabled_empty,
+        )
+        self.rail = DfCard(self.right_host, width=S(SIZES["detail.collapsedRail"]))
+        self.rail.pack_propagate(False)
+        rail_arrow = tk.Label(
+            self.rail, text="‹", bg=C["bg.surface"], fg=C["primary"],
+            font=font_tuple("display"), anchor="center", cursor="hand2", takefocus=True, bd=0,
+        )
+        rail_arrow.pack(fill="x", pady=(S(SPACE["s"]), 0))
+        rail_label = tk.Label(
+            self.rail, text=copy.DETAIL_COLLAPSE_RAIL_TEXT, bg=C["bg.surface"], fg=C["primary"],
+            font=font_tuple("caption"), anchor="n", cursor="hand2", takefocus=True, bd=0,
+        )
+        rail_label.pack(fill="both", expand=True, pady=(S(SPACE["xs"]), 0))
+        for w in (self.rail, rail_arrow, rail_label):
+            w.configure(cursor="hand2")
+            for ev in ("<Button-1>", "<Return>", "<space>"):
+                w.bind(ev, self._expand_detail)
+
+        self.details.pack(fill="both", expand=True)
+
+    def _bind_shortcuts(self) -> None:
+        self.root.bind("<Control-f>", self._focus_search)
+        self.root.bind("<Control-q>", lambda _e: self._quit())
+        self.root.bind("<F5>", lambda _e: self._refresh_results())
+        self.root.bind("<Escape>", self._on_escape)
+        self.root.bind("<Control-t>", self._shortcut_edit_tags)
+        self.table.tree.bind("<Delete>", lambda _e: self._confirm_removal())
+
+    # ------------------------------------------------------------------
+    # Responsive detail panel & sash management
+    # ------------------------------------------------------------------
+    def _on_root_resize(self, event) -> None:
+        if event.widget is not self.root:
+            return
+        narrow = event.width < S(SIZES["detail.collapseWidth"])
+        if narrow != self._narrow:
+            self._narrow = narrow
+            self._detail_expanded = not narrow
+            self._layout_detail()
+        self._update_filter_bar_layout(event.width)
+
+    def _update_filter_bar_layout(self, width: int) -> None:
+        wrap = width < S(1160)
+        if wrap == self._filter_wrapped:
+            return
+        self._filter_wrapped = wrap
+        self._controls_group.pack_forget()
+        if wrap:
+            self._filter_row2.pack(
+                in_=self._filter_deck,
+                after=self._filter_row1,
+                fill="x",
+                padx=S(SPACE["l"]),
+                pady=(0, S(SPACE["s"])),
+            )
+            self._controls_group.pack(in_=self._filter_row2, side="left")
+        else:
+            self._filter_row2.pack_forget()
+            self._controls_group.pack(in_=self._filter_row1, side="left", padx=(S(SPACE["s"]), 0))
+
+    def _layout_detail(self) -> None:
+        show_inline = self._detail_expanded and not self._narrow
+        if show_inline:
+            self.details.place_forget()
+            self.rail.pack_forget()
+            self.details.pack(fill="both", expand=True)
+        elif self._detail_expanded and self._narrow:
+            self.details.pack_forget()
+            self.rail.pack(fill="both", expand=True)
+            width = min(self._detail_width, max(S(SIZES["detail.minWidth"]), self.body_area.winfo_width() - S(60)))
+            self.details.place(in_=self.body_area, relx=1.0, relheight=1.0, width=width, anchor="ne")
+            self.details.lift()
+        else:
+            self.details.place_forget()
+            self.details.pack_forget()
+            self.rail.pack(fill="both", expand=True)
+        self.root.after_idle(self._position_sash)
+
+    def _position_sash(self) -> None:
+        if len(self.pane.panes()) != 2:
+            return
+        pane_w = self.pane.winfo_width()
+        if pane_w <= S(100):
+            return
+        show_pane = self._detail_expanded and not self._narrow
+        width = self._detail_width if show_pane else S(SIZES["detail.collapsedRail"])
+        maximum = pane_w - S(SPACE["xs"])
+        if show_pane:
+            min_table = S(SIZES["col.checkType"] + SIZES["col.nameMin"] + SIZES["col.status"] + SIZES["col.mtime"])
+            width = min(width, max(S(SIZES["detail.minWidth"]), maximum - min_table))
+        try:
+            self.pane.sashpos(0, max(S(200), maximum - width))
+        except tk.TclError:
+            pass
+
+    def _save_sash(self, _event=None) -> None:
+        if self._detail_expanded and not self._narrow and len(self.pane.panes()) == 2:
+            width = self.pane.winfo_width() - self.pane.sashpos(0) - S(SPACE["xs"])
+            clamped = min(S(SIZES["detail.maxWidth"]), max(S(SIZES["detail.minWidth"]), width))
+            self._detail_width = clamped
+            logical = int(round(clamped / max(0.5, S(100) / 100.0)))
+            self._update_config(detail_panel_width=max(320, min(520, logical)))
+        self._position_sash()
+
+    def _toggle_detail(self) -> None:
+        self._detail_expanded = not self._detail_expanded
+        self._layout_detail()
+
+    def _expand_detail(self, _event=None):
+        if not self._detail_expanded:
+            self._detail_expanded = True
+            self._layout_detail()
+        return "break"
+
+    # ------------------------------------------------------------------
+    # Top bar navigation & More menu (handbook 4.1.2)
+    # ------------------------------------------------------------------
+    def _open_more_menu(self) -> None:
+        menu = flat_menu(self.more_nav_btn)
+        handlers = {
+            "sync": self._sync_clicked,
+            "unreadable": self._open_unreadable_in_tasks,
+            "credits": self._open_credits,
+            "onboarding": self._open_onboarding,
+            "help": self._open_help,
+            "about": self._open_about,
+            "quit": self._quit,
+        }
+        for key, label_text in copy.MORE_MENU_ITEMS:
+            if label_text == "---":
+                menu.add_separator()
+            else:
+                menu.add_command(label=label_text, command=handlers.get(key))
+        try:
+            menu.tk_popup(
+                self.more_nav_btn.winfo_rootx(),
+                self.more_nav_btn.winfo_rooty() + self.more_nav_btn.winfo_height(),
+            )
+        finally:
+            menu.grab_release()
+        menu.bind("<Unmap>", lambda _e: menu.after_idle(menu.destroy))
+
+    def _open_unreadable_in_tasks(self) -> None:
+        if self.db is not None:
+            try:
+                rows = self.db.search(limit=None, ai_level="read_failed", fold_duplicates=False)
+                items = [
+                    classify_failure(row["path"], "本地未提取到正文", source="ai", is_read_failed=True)
+                    for row in rows
+                ]
+                self.task_drawer.add_failures(items)
+            except Exception:
+                pass
+        self._open_task_drawer(tab="attention", filter_category=CAT_READ_FAILED)
+
+    def _open_help(self) -> None:
+        owned_message(self.root, messagebox.showinfo, copy.HELP_TITLE, copy.HELP_BODY)
+
+    def _open_about(self) -> None:
+        body = f"{copy.APP_TITLE_V3}\n{copy.SETTINGS_CREDITS}\n\n{_GITHUB_URL}"
+        if owned_message(self.root, messagebox.askyesno, copy.ABOUT_TITLE,
+                         body + f"\n\n{copy.ABOUT_OPEN_GITHUB}？"):
+            try:
+                webbrowser.open(_GITHUB_URL)
+            except Exception:
+                owned_message(self.root, messagebox.showinfo, copy.BROWSER_ERROR, copy.GITHUB_FALLBACK)
+
+    # ------------------------------------------------------------------
+    # Task Center drawer toggles & status bar sync
+    # ------------------------------------------------------------------
+    def _open_task_drawer(self, tab: str = "progress", *, filter_category: str | None = None) -> None:
+        if not self._drawer_open:
+            self._drawer_open = True
+            self.task_drawer.pack(side="bottom", fill="x", before=self.body_area)
+        self.task_drawer.select_tab(tab, filter_category=filter_category)
+
+    def _close_task_drawer(self) -> None:
+        if self._drawer_open:
+            self._drawer_open = False
+            self.task_drawer.pack_forget()
+
+    def _toggle_task_drawer(self) -> None:
+        if self._drawer_open:
+            self._close_task_drawer()
+        else:
+            self._open_task_drawer("progress")
+
+    def _refresh_task_indicators(self) -> None:
+        active = self.task_vm.active_task
+        queued_count = len(self.task_vm.queued_tasks)
+        running_count = (1 if active is not None else 0) + queued_count
+        if running_count > 0:
+            self.tasks_nav_btn.set_text(copy.TASK_NAV_BADGE_FMT.format(label=copy.NAV_TASKS, count=running_count))
+        else:
+            self.tasks_nav_btn.set_text(copy.NAV_TASKS)
+
+        if active is not None:
+            self.task_pill_label.configure(
+                text=copy.STATUSBAR_TASK_RUNNING_FMT.format(done=active.done, total=active.total),
+                fg=STATUS_PILLS["ai"]["fg"],
+            )
+        else:
+            fail_n = self.task_drawer.failure_count()
+            if fail_n > 0:
+                self.task_pill_label.configure(
+                    text=copy.TASK_TAB_NEEDS_ATTENTION_FMT.format(count=fail_n),
+                    fg=STATUS_PILLS["warning"]["fg"],
+                )
+            else:
+                self.task_pill_label.configure(text=copy.STATUSBAR_TASK_IDLE, fg=C["text.secondary"])
+
+        if self._drawer_open:
+            self.task_drawer.refresh_progress()
+            if self.task_drawer.active_tab == "logs":
+                self.task_drawer.refresh_logs()
+
+    # ------------------------------------------------------------------
+    # Onboarding / Library / Settings windows
+    # ------------------------------------------------------------------
     def _maybe_open_onboarding(self) -> None:
         if self.db is not None and not load_config(self._config_path()).get("onboarding_done"):
             self._onboarding_job = self.root.after(250, self._open_onboarding)
@@ -285,6 +803,8 @@ class DocFinderApp:
             self.root, self._app_dir(), self.db, self._config_path(),
             open_library=self._open_library, on_done=self._index_changed,
             on_config_changed=self._refresh_ai_status,
+            quota=self.quota, on_quota=self._refresh_quota,
+            on_ai_organize=self._organize_paths_fast,
         )
 
     def _open_library(self, *, master=None, **options):
@@ -292,79 +812,109 @@ class DocFinderApp:
         if refocus(self._library_win):
             front_dialog(self._library_win)
             if options.get("from_onboarding") and self._library_win.master is not owner:
-                owned_message(self._library_win, messagebox.showinfo, "资料库已打开",
-                              "请处理完当前资料库窗口，再回到向导开始首次建库。")
+                owned_message(self._library_win, messagebox.showinfo, copy.LIBRARY_ALREADY_OPEN,
+                              copy.LIBRARY_ALREADY_OPEN_HINT)
                 return None
             return self._library_win
         if self.db is None:
-            self._set_status("数据库未就绪，无法打开资料库", error=True)
+            self._set_status(copy.LIBRARY_DATABASE_ERROR, error=True)
             return None
-        self._library_win = LibraryDialog(owner, self.db, self._config_path(),
-                                          on_import=self._index_changed, quota=self.quota,
-                                          on_quota=self._refresh_quota, **options)
+        self._library_win = LibraryDialog(
+            owner, self.db, self._config_path(),
+            on_import=self._index_changed, quota=self.quota,
+            on_quota=self._refresh_quota,
+            on_open_tasks=self._open_task_center,
+            on_ai_organize=self._organize_paths_fast,
+            **options,
+        )
         return self._library_win
 
     def _open_settings(self) -> None:
-        from ui.onboarding import SettingsDialog
+        from ui.settings_dialog import SettingsDialog
 
         if refocus(self._settings_win):
             front_dialog(self._settings_win)
             return
+        total_files = 0
+        if self.db is not None:
+            try:
+                total_files = len(self.db.indexed_keys())
+            except Exception:
+                total_files = 0
         self._settings_win = SettingsDialog(
-            self.root, config_path=self._config_path(), on_saved=self._refresh_ai_status, app_dir=self._app_dir(),
-            on_reread_all=self._confirm_reread_all
+            self.root, config_path=self._config_path(),
+            on_saved=self._refresh_ai_status, app_dir=self._app_dir(),
+            on_reread_all=self._confirm_reread_all,
+            on_rerun_wizard=self._open_onboarding,
+            on_ai_disabled=self._stop_running_ai_from_settings,
+            quota=self.quota,
+            total_files_count=total_files,
         )
 
-    def _refresh_ai_status(self) -> None:
-        from core.ai_client import DEFAULT_DOUBAO_EXE
+    def _open_task_center(self) -> None:
+        if not self.task_drawer.is_open:
+            self._toggle_task_drawer()
 
+    def _stop_running_ai_from_settings(self) -> None:
+        if self._tag_stop is not None:
+            self._tag_stop.set()
+        self._refresh_ai_status()
+
+    def _organize_paths_fast(self, paths: list[str]) -> None:
+        if paths and self._ai_enabled:
+            self._start_ai_tag("coarse", paths=list(paths))
+
+    # ------------------------------------------------------------------
+    # AI status, quota & overview refresh
+    # ------------------------------------------------------------------
+    def _refresh_ai_status(self) -> None:
         config = load_config(self._config_path())
         configured = config.get("doubao_exe")
         path = os.path.normpath(os.path.expandvars(configured or DEFAULT_DOUBAO_EXE))
-        ready = (path.lower().endswith((".exe", ".cmd", ".bat")) and os.path.isfile(path)
-                 and "\\doubao\\application\\doubao.exe" not in path.lower())
-        enabled = config["ai_consent_granted"]
-        label = "🤖 豆包 CLI：已配置" if ready else "🤖 豆包 CLI：未配置"
+        ready = (
+            path.lower().endswith((".exe", ".cmd", ".bat"))
+            and os.path.isfile(path)
+            and "\\doubao\\application\\doubao.exe" not in path.lower()
+        )
+        enabled = bool(config.get("ai_consent_granted", False))
+        self._ai_enabled = enabled
+        self._ai_engine_ready = ready
+
         if not enabled:
-            label = "AI 已关闭 · 设置"
+            self.ai_status_label.configure(text=copy.STATUSBAR_AI_DISABLED, fg=C["text.secondary"])
             if self._tag_stop is not None:
                 self._tag_stop.set()
-        self.ai_status.configure(
-            text=label, fg=_SUCCESS if ready and enabled else _WARNING,
-            command=self._open_settings if not enabled else self._open_onboarding if not ready else "",
-            cursor="arrow" if ready and enabled else "hand2",
-        )
-        self.ai_btn.configure(state="normal" if enabled and not self._ai_busy else "disabled")
-        for level, button in self.ai_buttons.items():
-            available = enabled and (self._tag_stop is None or
-                                     (self._tag_level == level and not self._tag_stop.is_set()))
-            button.configure(state="normal" if available else "disabled")
+        elif ready:
+            self.ai_status_label.configure(text=copy.STATUSBAR_AI_CONNECTED, fg=STATUS_PILLS["success"]["fg"])
+        else:
+            self.ai_status_label.configure(text=copy.STATUSBAR_AI_NEED_LOGIN, fg=STATUS_PILLS["warning"]["fg"])
+
+        # Update AI search box disabled state if currently in AI search mode
+        if self._search_mode == 1:
+            self.search_entry.configure(state="normal" if enabled else "disabled")
+            if not enabled:
+                self._show_ai_disabled_empty()
+            else:
+                self._refresh_empty_state()
+
+        self._refresh_batch_bar()
+        self._refresh_details()
         if self._library_win is not None and self._library_win.winfo_exists():
             self._library_win.refresh_ai_consent()
 
-    def _refresh_quota(self):
+    def _refresh_quota(self) -> None:
         totals = self.quota.today()
-        last = totals.get("last", {})
-        text = f"今日 AI 调用 {totals.get('calls', 0)} 次（上次任务 {last.get('calls', 0)} 次）"
-        changes = last.get("balance_change", {})
-        change = next(((key, changes[key]) for key in ("credits", "quota") if key in changes), None)
-        if change:
-            _source, amount = change
-            text += f" · 上次已观测额度{'减少' if amount >= 0 else '增加'} {abs(amount):g}"
-        elif "usage" in last.get("usage", {}):
-            text += f" · 上次 usage {last['usage']['usage']:g}"
-        if self.quota.last_error:
-            text += " · 仅本次运行"
-        self.quota_button.configure(text=text)
+        calls = int(totals.get("calls", 0))
+        self.quota_button.set_text(copy.STATUSBAR_QUOTA_FMT.format(count=calls))
 
-    def _open_credits(self):
-        owned_message(self.root, messagebox.showinfo, "每日领额度", _CREDITS_NOTICE)
+    def _open_credits(self) -> None:
+        owned_message(self.root, messagebox.showinfo, copy.CLAIM_DAILY_AI, _CREDITS_NOTICE)
 
-    def _require_ai(self):
+    def _require_ai(self) -> bool:
         if ai_allowed(self._config_path()):
             return True
         self._refresh_ai_status()
-        self._set_status("AI 功能已关闭，可在「设置」重新开启。", error=True)
+        self._set_status(copy.AI_DISABLED_SETTINGS_HINT, error=True)
         return False
 
     def _refresh_overview(self) -> None:
@@ -373,555 +923,727 @@ class DocFinderApp:
         if self.db is None:
             return
         try:
-            total, summarized, tagged = self.db.index_counts()
-            last_sync = self.db.get_last_sync()
+            total, _summarized, _tagged = self.db.index_counts()
         except Exception as exc:
-            self._set_status(f"读取建库状态失败：{exc}", error=True)
+            self._set_status(copy.LIBRARY_COUNT_ERROR.format(exc=exc), error=True)
             return
-        self.index_status.configure(
-            text=f"📦 已建库：{total:,} 项（🤖 AI已总结 {summarized:,} · 🏷️ 手动标签 {tagged:,}）"
-        )
-        if last_sync:
-            finished_at, succeeded = last_sync
-            time_text = datetime.fromisoformat(finished_at).strftime("%H:%M")
-            self.sync_status.configure(
-                text=f"🕒 最近同步：{time_text} " + ("✅ 成功" if succeeded else "❌ 失败"),
-                fg=_SUCCESS if succeeded else _DANGER,
-            )
+        self._total_library_count = int(total)
+        if not self._hover_folder:
+            self.index_status.configure(text=copy.STATUSBAR_LIBRARY_FMT.format(total=self._total_library_count))
+        self._refresh_task_indicators()
 
     def _index_changed(self) -> None:
-        self._refresh_results()
         self._refresh_overview()
+        self._refresh_results()
 
-    def _poll_data_version(self) -> None:
-        self._refresh_quota()
-        if self.db is not None:
-            try:
-                current = self.db.data_version()
-                if current != self._data_version and self._refresh_results(show_status=False):
-                    self._data_version = current
-                    self._refresh_overview()
-            except Exception as exc:
-                self._set_status(f"无法检查资料库更新：{exc}", error=True)
-        self._version_job = self.root.after(1500, self._poll_data_version)
+    # ------------------------------------------------------------------
+    # Search mode, filters & sorting (handbook 4.1.2 / 4.1.3)
+    # ------------------------------------------------------------------
+    def _focus_search(self, _event=None):
+        self.search_entry.focus_set()
+        self.search_entry.select_range(0, "end")
+        return "break"
 
-    def _poll_events(self) -> None:
-        if self._show_requested is not None and self._show_requested.is_set():
-            self._show_requested.clear()
-            self._show_window()
-        for _ in range(80):
-            try:
-                action, args = self._events.get_nowait()
-            except queue.Empty:
-                break
-            try:
-                action(*args)
-            except Exception as exc:
-                self._set_status(f"无法更新界面：{exc}", error=True)
-            if getattr(self, "_closed", False):
-                return
-        self._event_job = self.root.after(80, self._poll_events)
+    def _on_search_mode_change(self, mode: int) -> None:
+        self._search_mode = int(mode)
+        self._cancel_search_job()
+        self._clear_ai_search_strip()
+        self._clear_local_fallback_strip()
+        self._active_ai_search = False
+        self._ai_preferred_category = ""
+        self._fallback_or_active = False
+        self._set_date_range("", "", refresh=False)
+        if self._search_mode == 1:
+            self.local_opts_frame.pack_forget()
+            self.ai_search_strip.pack(fill="x")
+            self.search_box.set_placeholder(copy.SEARCH_PLACEHOLDER_AI)
+            if not self._ai_enabled:
+                self.search_entry.configure(state="disabled")
+                self._show_ai_disabled_empty()
+            else:
+                self.search_entry.configure(state="normal")
+                self._maybe_show_ai_search_privacy_hint()
+                self._refresh_empty_state()
+        else:
+            self.ai_search_strip.pack_forget()
+            self.local_opts_frame.pack(fill="x")
+            self.search_entry.configure(state="normal")
+            self.search_box.set_placeholder(copy.SEARCH_PLACEHOLDER_LOCAL)
+            if self.sort_var.get() == "relevance":
+                self._set_sort_mode("mtime_desc")
+            self._refresh_results()
 
-    def _post(self, action, *args):
-        self._events.put((action, args))
+    def _clear_ai_search_strip(self) -> None:
+        for child in self.ai_search_strip.winfo_children():
+            child.destroy()
 
-    def _build_ui(self) -> None:
-        container = tk.Frame(self.root, bg=_BG)
-        container.pack(fill="both", expand=True, padx=14, pady=12)
+    def _clear_local_fallback_strip(self) -> None:
+        for child in self.local_fallback_strip.winfo_children():
+            child.destroy()
+        if self.local_fallback_strip.winfo_manager():
+            self.local_fallback_strip.pack_forget()
 
-        footer = tk.Frame(container, bg=_BG)
-        footer.pack(side="bottom", fill="x")
-        self.feedback = TaskFeedback(footer)
-        self.feedback.pack(fill="x", pady=(6, 0))
+    def _set_sort_mode(self, code: str) -> None:
+        if code in _SORT_CODES:
+            self.sort_var.set(code)
+            idx = _SORT_CODES.index(code)
+            if self.sort_combo.current() != idx:
+                self.sort_combo.current(idx)
 
-        # ---- 状态栏 ----
-        self.status_var = tk.StringVar(value="就绪")
-        self.status_label = tk.Label(
-            footer,
-            textvariable=self.status_var,
-            font=_FONT_SM,
-            bg=_BG,
-            fg=_MUTED,
-            anchor="w",
-        )
-        self.status_label.pack(fill="x", pady=(8, 0))
-        notice = tk.Frame(footer, bg="#EAF0F9")
-        notice.pack(fill="x", pady=(5, 0))
-        tk.Label(notice, text="【重要提醒】", bg="#EAF0F9", fg=_TEXT,
-                 font=("Microsoft YaHei UI", 9, "bold"), anchor="w").pack(anchor="w", padx=8)
-        self.disclaimer = tk.Label(notice, text=_DISCLAIMER, bg="#EAF0F9", fg=_TEXT,
-                                   font=_FONT_SM, anchor="w", justify="left", padx=8, pady=2)
-        self.disclaimer.pack(fill="x")
-        self.disclaimer.bind("<Configure>", lambda event:
-                             self.disclaimer.configure(wraplength=max(200, event.width - 16)))
+    def _set_date_range(self, date_from: str, date_to: str, *, refresh: bool = False) -> None:
+        self.date_picker.set_range(date_from or "", date_to or "", notify=False)
+        self._date_from, self._date_to = self.date_picker.get_range()
+        if refresh:
+            self._refresh_results()
 
-        # ---- 顶部品牌 + 搜索行 ----
-        header = tk.Frame(container, bg=_BG)
-        header.pack(fill="x")
+    def _on_date_range_change(self, date_from: str, date_to: str) -> None:
+        self._date_from = date_from
+        self._date_to = date_to
+        self._refresh_results()
 
+    def _maybe_show_ai_search_privacy_hint(self) -> None:
+        if load_config(self._config_path()).get("ai_search_hint_dismissed"):
+            return
+        self._clear_ai_search_strip()
+        row = tk.Frame(self.ai_search_strip, bg=C["bg.surface"], bd=0)
+        row.pack(fill="x")
         tk.Label(
-            header,
-            text="DocFinder",
-            font=_FONT_TITLE,
-            bg=_BG,
-            fg=_TEXT,
+            row, text=copy.AI_SEARCH_PRIVACY_HINT, bg=C["bg.surface"], fg=C["text.tertiary"],
+            font=font_tuple("caption"), bd=0,
         ).pack(side="left")
-        actions = tk.Frame(container, bg=_BG)
-        actions.pack(fill="x", pady=(8, 0))
-        action_specs = (
-            ("AI 粗读", lambda: self._toggle_ai_tag("coarse"),
-             "只看文件名，最省额度。优先处理勾选项，未勾选时处理当前筛选中未总结的文件。"),
-            ("AI 精读", lambda: self._toggle_ai_tag("fine"),
-             "分批阅读勾选文件的正文节选，比粗读更耗额度。相似文件只读一份，再点一次可以停止。"),
-            ("AI 直读", lambda: self._toggle_ai_tag("direct"),
-             "把勾选文件的副本交给豆包逐份读取，可能更耗额度。推荐用于读取失败的扫描 PDF 或旧 DOC。"),
-            ("资料库管理", self._open_library, "从指定目录查找新文档，选择全部入库、交给 AI 筛选或自己勾选。"),
-            ("同步", self._sync_clicked, "检查默认工作区中已入库文件的移动和删除，并统计发现的新文档。"),
-            ("新手向导", self._open_onboarding, "两步完成环境配置、授权、工作区选择和首次建库。"),
-            ("每日领额度", self._open_credits, "查看如何在豆包电脑版手动领取免费额度。"),
-            ("设置", self._open_settings, "更换豆包 CLI 路径，或设置点 X 时是隐藏到托盘还是退出。"),
-        )
-        buttons = []
-        for label, command, tooltip in action_specs:
-            button = self._flat_button(actions, label, "#EEF2FA", "#2F4C7C", "#DFE7F5", command, tooltip)
-            button.pack(side="left", padx=(0, 6))
-            buttons.append(button)
-        self.coarse_btn, self.fine_btn, self.direct_btn, _, self.sync_btn, *_ = buttons
-        self.ai_buttons = dict(zip(_AI_NAMES, buttons[:3]))
-        self.remove_button = self._flat_button(
-            actions, "删除所选", "#FBE9E9", "#923838", "#F5D3D3", self._confirm_removal,
-            "优先处理勾选的文件，未勾选时处理高亮行。确认后可仅移除索引，或将原文件移至回收站。",
-        )
-        self.remove_button.pack(side="right")
 
-        search_row = tk.Frame(container, bg=_BG)
-        search_row.pack(fill="x", pady=(8, 0))
+        def dismiss():
+            self._update_config(ai_search_hint_dismissed=True)
+            row.destroy()
 
-        entry_wrap = tk.Frame(
-            search_row,
-            bg=_CARD,
-            highlightbackground=_BORDER,
-            highlightthickness=1,
-        )
-        entry_wrap.pack(side="left", fill="x", expand=True)
+        DfButton(
+            row, copy.AI_SEARCH_HINT_DISMISS, dismiss,
+            variant="link", size="sm", background=C["bg.surface"],
+        ).pack(side="left", padx=(S(SPACE["s"]), 0))
 
-        tk.Label(
-            entry_wrap,
-            text="搜",
-            font=_FONT_SM,
-            bg=_CARD,
-            fg="#A3AABA",
-        ).pack(side="left", padx=(10, 4))
+    def _on_only_name_tags_toggle(self) -> None:
+        self._update_config(search_only_name_tags=bool(self.tags_and_name_only.get()))
+        self._refresh_results()
 
-        self.search_var = tk.StringVar()
-        self.search_entry = tk.Entry(
-            entry_wrap,
-            textvariable=self.search_var,
-            font=_FONT_ENTRY,
-            bg=_CARD,
-            fg=_TEXT,
-            relief="flat",
-            highlightthickness=0,
-            insertbackground=_TEXT,
-        )
-        self.search_entry.pack(side="left", fill="x", expand=True, ipady=8, padx=(0, 8))
-        self.search_var.trace_add("write", lambda *_: self._on_query_change())
-        self.search_entry.bind("<Return>", lambda _e: self._refresh_results())
-        self.search_entry.bind("<Escape>", lambda _e: self._clear_query())
+    def _pick_type(self, kind: str) -> None:
+        current = self.category_var.get()
+        if kind == current:
+            return
+        if current in self.type_chips:
+            self.type_chips[current].set_selected(False)
+        self.category_var.set(kind)
+        if kind in self.type_chips:
+            self.type_chips[kind].set_selected(True)
+        self._refresh_results()
 
-        self.ai_btn = self._flat_button(
-            search_row, "AI 搜", _ACCENT, "#FFFFFF", _ACCENT_HOVER, self._ai_search,
-            "用一句话搜索，例如「两个月前签的合同」。会调用一次豆包 AI 解析日期和关键词。",
-        )
-        self.ai_btn.pack(side="left", padx=(8, 0))
-        self.tags_and_name_only = tk.BooleanVar(value=True)
-        only = ttk.Checkbutton(search_row, text="仅搜名称与标签", variable=self.tags_and_name_only,
-                               command=self._refresh_results)
-        only.pack(side="left", padx=(8, 0))
-        HoverTooltip(only, "取消勾选后将扩大范围，检索已保存的完整 AI 摘要。")
-        overview = tk.Frame(container, bg=_CARD, highlightbackground=_BORDER, highlightthickness=1)
-        overview.pack(fill="x", pady=(8, 0))
-        self.index_status = tk.Label(overview, text="📦 已建库：—", bg=_CARD, fg=_TEXT, font=_FONT_SM)
-        self.index_status.pack(side="left", padx=8, pady=6)
-        ttk.Separator(overview, orient="vertical").pack(side="left", fill="y", pady=6)
-        self.ai_status = tk.Button(
-            overview, bg=_CARD, activebackground=_CARD, font=_FONT_SM, relief="flat", bd=0,
-            padx=8, command=self._open_onboarding,
-        )
-        self.ai_status.pack(side="left")
-        HoverTooltip(self.ai_status, "检查已配置的豆包 CLI 路径。未配置时，点击打开新手向导。")
-        ttk.Separator(overview, orient="vertical").pack(side="left", fill="y", pady=6)
-        self.sync_status = tk.Label(overview, text="🕒 最近同步：暂无记录", bg=_CARD, fg=_MUTED, font=_FONT_SM)
-        self.sync_status.pack(side="left", padx=8)
-        self.quota_button = tk.Button(overview, bg=_CARD, activebackground=_CARD, fg=_ACCENT,
-                                     relief="flat", bd=0, cursor="hand2", font=_FONT_SM,
-                                     command=self._open_credits)
-        self.quota_button.pack(side="left", padx=6)
-        HoverTooltip(self.quota_button, "只统计 DocFinder 的 AI 调用。点击可查看领取免费额度的方法。")
+    def _on_status_combo_selected(self, _event=None) -> None:
+        idx = self.status_combo.current()
+        if 0 <= idx < len(_STATUS_CODES):
+            code = _STATUS_CODES[idx]
+            if self.state_filter.get() != code:
+                self.state_filter.set(code)
+            self._refresh_results()
 
-        # ---- 分类筛选行 ----
-        cat_row = tk.Frame(container, bg=_BG)
-        cat_row.pack(fill="x", pady=(10, 8))
+    def _sync_status_combo_from_var(self, *_args) -> None:
+        code = self.state_filter.get()
+        if code in _STATUS_CODES:
+            idx = _STATUS_CODES.index(code)
+            if self.status_combo.current() != idx:
+                self.status_combo.current(idx)
 
-        self.category_var = tk.StringVar(value="all")
-        for key, label in _CATEGORY_LABELS:
-            rb = tk.Radiobutton(
-                cat_row,
-                text=label,
-                value=key,
-                variable=self.category_var,
-                command=self._refresh_results,
-                font=_FONT_SM,
-                bg=_BG,
-                fg="#4B5266",
-                activebackground=_BG,
-                activeforeground=_ACCENT,
-                selectcolor=_BG,
-                relief="flat",
-                bd=0,
-                highlightthickness=0,
-                cursor="hand2",
-                padx=6,
-            )
-            rb.pack(side="left", padx=(0, 10))
-            HoverTooltip(rb, "显示所有类型的搜索结果。" if key == "all" else f"只显示「{label}」类搜索结果。")
+    def _on_sort_combo_selected(self, _event=None) -> None:
+        idx = self.sort_combo.current()
+        if 0 <= idx < len(_SORT_CODES):
+            self.sort_var.set(_SORT_CODES[idx])
+            self._refresh_results()
 
-        state_row = tk.Frame(container, bg=_BG)
-        state_row.pack(fill="x", pady=(0, 8))
-        self.state_filter = tk.StringVar(value="all")
-        for key, label in _STATE_LABELS:
-            button = tk.Radiobutton(state_row, text=label, value=key, bg=_BG,
-                                    activebackground=_BG, variable=self.state_filter,
-                                    command=self._refresh_results, font=_FONT_SM)
-            button.pack(side="left", padx=(0, 5))
-        self.checked_label = tk.StringVar(value="已勾选 0 项")
-        tk.Label(state_row, textvariable=self.checked_label, bg=_BG, fg=_TEXT, font=_FONT_SM).pack(
-            side="right", padx=(6, 0))
-        for count in (500, 200, 100):
-            button = ttk.Button(state_row, text=f"选{count}", width=6,
-                                command=lambda amount=count: self._check_visible(amount))
-            button.pack(side="right", padx=(4, 0))
-            HoverTooltip(button, f"勾选当前筛选结果的前 {count} 个文件。")
-
-        # ---- 结果列表 ----
-        pane = self.pane = ttk.PanedWindow(container, orient="horizontal")
-        table_wrap = tk.Frame(pane, bg=_CARD, highlightbackground=_BORDER, highlightthickness=1)
-        pane.add(table_wrap, weight=1)
-        self.details = FileDetails(pane, (
-            ("打开文件", lambda: self._detail_action(self._open_selected)),
-            ("定位文件夹", lambda: self._detail_action(self._reveal_selected)),
-            ("查看/修改文件信息", lambda: self._detail_action(self._edit_tags_selected)),
-        ), (("定位文件夹", self._reveal_selected), ("打开", self._open_selected)))
-        pane.add(self.details, weight=0)
-
-        def initial_sash(event):
-            if event.width > 450:
-                pane.sashpos(0, event.width - 325)
-                pane.unbind("<Configure>", sash_binding)
-
-        sash_binding = pane.bind("<Configure>", initial_sash)
-
-        columns = ("checked", "type", "state", "name", "tags", "summary", "path")
-        self.tree = ttk.Treeview(
-            table_wrap,
-            columns=columns,
-            show="headings",
-            style="Results.Treeview",
-            selectmode="extended",
-        )
-        headings = {
-            "checked": ("☑", 36, "center"),
-            "type": ("类型", 72, "center"),
-            "state": ("状态", 110, "center"),
-            "name": ("名称", 250, "w"),
-            "tags": ("标签", 170, "w"),
-            "summary": ("摘要", 300, "w"),
-            "path": ("路径", 420, "w"),
-        }
-        for col, (text, width, anchor) in headings.items():
-            self.tree.heading(col, text=text)
-            self.tree.column(col, width=width, anchor=anchor, stretch=col not in ("checked", "type", "state"))
-
-        self.tree.heading("checked", text="☐", command=self._toggle_check_all)
-        hsb = ttk.Scrollbar(table_wrap, orient="horizontal", command=self.tree.xview)
-        self.tree.configure(xscrollcommand=hsb.set)
-        hsb.pack(side="bottom", fill="x")
-        vsb = ttk.Scrollbar(table_wrap, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vsb.set)
-        vsb.pack(side="right", fill="y")
-        self.tree.pack(side="left", fill="both", expand=True)
-        self.tree.tag_configure("odd", background=_CARD)
-        self.tree.tag_configure("even", background=_ROW_ALT)
-
-        self.tree.bind("<<TreeviewSelect>>", lambda _event: self._refresh_details())
-        self.tree.bind("<Button-1>", self._check_click)
-        self.tree.bind("<space>", lambda _event: self._toggle_check(self.tree.focus()))
-        self.tree.bind("<Double-1>", self._open_selected)
-        self.tree.bind("<Button-3>", self._show_context_menu)
-        self.tree.bind("<Return>", self._open_selected)
-
-        pane.pack(fill="both", expand=True)
-
-        # ---- 右键菜单 ----
-        self.menu = tk.Menu(self.root, tearoff=0, font=_FONT_SM)
-        self.menu.add_command(label="打开", command=self._open_selected)
-        self.menu.add_command(label="定位到文件夹", command=self._reveal_selected)
-        self.menu.add_separator()
-        self.menu.add_command(label="查看/修改文件信息", command=self._edit_tags_selected)
-        self.menu.add_command(label="删除", command=self._confirm_removal)
-
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.root.bind("<Control-q>", lambda _e: self._quit())
-
-        if self.db is None:
-            self._set_status(
-                f"数据库未就绪：{self._db_error or 'core.db 不可用'}", error=True
-            )
-
-    def _flat_button(self, parent, text, bg, fg, hover, command, tooltip):
-        btn = tk.Button(
-            parent,
-            text=text,
-            font=_FONT,
-            bg=bg,
-            fg=fg,
-            activebackground=hover,
-            activeforeground=fg,
-            relief="flat",
-            bd=0,
-            padx=16,
-            pady=7,
-            cursor="hand2",
-            command=command,
-        )
-        btn.bind("<Enter>", lambda _e: btn.configure(bg=hover) if str(btn["state"]) != "disabled" else None)
-        btn.bind("<Leave>", lambda _e: btn.configure(bg=bg) if str(btn["state"]) != "disabled" else None)
-        HoverTooltip(btn, tooltip)
-        return btn
-
-    # ------------------------------------------------------------------ #
-    # 搜索
-    # ------------------------------------------------------------------ #
-    def _on_query_change(self) -> None:
-        # 手动改关键词即视为放弃上一次 AI 解析出的时间范围
-        self._date_from = ""
-        self._date_to = ""
+    def _cancel_search_job(self) -> None:
         if self._search_job is not None:
             try:
                 self.root.after_cancel(self._search_job)
-            except Exception:
+            except tk.TclError:
                 pass
-        self._search_job = self.root.after(220, self._refresh_results)
-
-    def _clear_query(self) -> None:
-        self.search_var.set("")
-
-    def _refresh_results(self, *, show_status=True) -> bool:
-        if self._search_job is not None:
-            self.root.after_cancel(self._search_job)
             self._search_job = None
-        if self.db is None:
-            return False
-        query = self.search_var.get().strip()
-        category = self.category_var.get()
-        try:
-            rows = self._search_rows(limit=300)
-        except Exception as exc:
-            self._set_status(f"搜索失败：{exc}", error=True)
-            return False
-        self._render(rows or [], query, category, show_status=show_status)
-        return True
 
-    def _search_rows(self, *, limit=None, pending_only=False):
-        return self.db.search(
-            self.search_var.get().strip(), self.category_var.get(), self._date_from, self._date_to,
-            limit, ai_level=self.state_filter.get(), pending_only=pending_only,
-            tags_and_name_only=self.tags_and_name_only.get(), fold_duplicates=True,
+    def _on_query_change(self) -> None:
+        if self._search_mode == 1:
+            if not self.search_var.get().strip():
+                self._active_ai_search = False
+                self._ai_preferred_category = ""
+                self._set_date_range("", "", refresh=False)
+                self._clear_ai_search_strip()
+                self._refresh_results()
+            return  # AI search does not debounce; only submits on Enter
+        self._cancel_search_job()
+        self._search_job = self.root.after(250, self._refresh_results)
+
+    def _on_search_submit(self) -> None:
+        self._cancel_search_job()
+        if self._search_mode == 1:
+            self._ai_search()
+        else:
+            self._refresh_results()
+
+    def _filter_signature(self):
+        return (
+            self.search_var.get().strip(),
+            self.category_var.get(),
+            self.state_filter.get(),
+            self.sort_var.get(),
+            self._date_from,
+            self._date_to,
+            bool(self.tags_and_name_only.get()),
+            self._search_mode,
+            self._active_ai_search,
+            self._ai_preferred_category,
         )
 
-    def _matching_files(self, *, pending_only=False):
-        if self.db is None:
-            return []
-        try:
-            return [row["path"] for row in self._search_rows(pending_only=pending_only) if not row["is_dir"]]
-        except Exception as exc:
-            self._set_status(f"读取当前筛选结果失败：{exc}", error=True)
-            return None
+    def _query_db_rows(
+        self,
+        *,
+        query: str,
+        category: str,
+        state: str,
+        pending_only: bool,
+        match_mode: str,
+        tags_and_name_only: bool,
+        preferred_category: str = "",
+    ) -> List[dict]:
+        db_category = "all" if category in ("text", "other") else category
+        db_state = "all" if state in ("reading", "ai_failed", "rate_limited") else state
+        rows = self.db.search(
+            query,
+            db_category,
+            self._date_from,
+            self._date_to,
+            None,
+            ai_level=db_state,
+            pending_only=pending_only,
+            tags_and_name_only=tags_and_name_only,
+            fold_duplicates=True,
+            match_mode=match_mode,
+            preferred_category=preferred_category,
+        )
+        if category in ("text", "other"):
+            rows = [
+                r for r in rows
+                if resolve_doc_type_family(r.get("path") or r.get("name", ""), r.get("category", "")) == category
+            ]
+        if state in ("reading", "ai_failed", "rate_limited"):
+            filtered = []
+            for r in rows:
+                sv = self._status_for_row(r)
+                if sv.code == state:
+                    filtered.append(r)
+            rows = filtered
+        return rows
 
-    def _render(self, rows: List[dict], query: str, category: str, *, show_status=True) -> None:
-        selected = self.tree.selection()
-        focused = self.tree.focus()
-        scroll = self.tree.yview()[0]
-        self.tree.delete(*self.tree.get_children())
-        self._rows = {}
-        for idx, row in enumerate(rows):
-            iid = _path_key(row["path"])
-            self._rows[iid] = row
-            self.tree.insert("", "end", iid=iid, values=self._row_values(iid, row),
-                             tags=("even" if idx % 2 else "odd",))
-        self.tree.selection_set(*(iid for iid in selected if iid in self._rows))
-        if focused in self._rows:
-            self.tree.focus(focused)
-        self.tree.yview_moveto(scroll)
-        self._refresh_details()
-        self._set_check_count()
+    def _search_rows(self, *, limit=None, pending_only=False) -> List[dict]:
+        query = self.search_var.get().strip()
+        category = self.category_var.get()
+        state = self.state_filter.get()
+        is_ai_result = (self._search_mode == 1 and self._active_ai_search and bool(query))
+        self._fallback_or_active = False
 
-        if not show_status or self._syncing or self._ai_busy:
-            return
-        keyword = f"，关键词「{query}」" if query else ""
-        scope = _CATEGORY_TEXT.get(category, "全部")
-        if not rows:
-            self._set_status(f"{scope}{keyword}：没有匹配结果")
+        if is_ai_result:
+            rows = self._query_db_rows(
+                query=query,
+                category=category,
+                state=state,
+                pending_only=pending_only,
+                match_mode="or",
+                tags_and_name_only=False,
+                preferred_category=self._ai_preferred_category,
+            )
         else:
-            self._set_status(f"{scope}{keyword}：命中 {len(rows)} 项（双击打开，右键更多操作）")
+            rows = self._query_db_rows(
+                query=query,
+                category=category,
+                state=state,
+                pending_only=pending_only,
+                match_mode="and",
+                tags_and_name_only=bool(self.tags_and_name_only.get()),
+            )
+            terms = [t for t in query.split() if t]
+            if not rows and len(terms) >= 2:
+                fallback_rows = self._query_db_rows(
+                    query=query,
+                    category=category,
+                    state=state,
+                    pending_only=pending_only,
+                    match_mode="or",
+                    tags_and_name_only=bool(self.tags_and_name_only.get()),
+                )
+                if fallback_rows:
+                    rows = fallback_rows
+                    self._fallback_or_active = True
 
-    def _row_values(self, key, row):
-        tags = " ".join(["#" + tag for tag in _as_list(row["manual_tags"])] + _as_list(row["ai_tags"]))
-        summary = row["summary"]
-        copies = row.get("duplicate_count", 0)
-        name = f"{row['name']} (+{copies}个同内容副本)" if copies else row["name"]
-        if key in self._ai_reading:
-            state = "⏳ AI 阅读中"
-        elif row["ai_level"] == "empty":
-            state = "空文档"
-        elif row["ai_level"] == "read_failed":
-            state = "⚠️ 读取失败"
-        elif key in self._ai_failed:
-            state = "❌ AI 失败"
-        elif row["ai_level"] == "fine":
-            state = "🤖 精读"
-        elif row["ai_level"] == "coarse":
-            state = "📝 粗读"
-        elif tags:
-            state = "🏷️ 已打标"
-        else:
-            state = "📄 仅索引"
-        return ("☑" if key in self._checked else "☐", TYPE_LABELS.get(row["category"], "其他"),
-                state, name, tags, summary, row["path"])
+        sort_mode = self.sort_var.get()
+        if sort_mode == "relevance" or self._fallback_or_active:
+            pass  # Preserve DB hit_count + preferred_category + BM25 relevance ranking
+        elif sort_mode == "mtime_desc":
+            rows.sort(key=lambda r: float(r.get("mtime") or 0.0), reverse=True)
+        elif sort_mode == "name_asc":
+            rows.sort(key=lambda r: str(r.get("name") or "").casefold())
+        elif sort_mode == "size_desc":
+            rows.sort(key=lambda r: int(r.get("size") or 0), reverse=True)
 
-    def _refresh_ai_row(self, path):
-        key = _path_key(path)
-        if key in self._rows:
-            row = self.db.get_item(path)
-            if row is not None:
-                row["duplicate_count"] = self._rows[key].get("duplicate_count", 0)
-                self._rows[key] = row
-                self.tree.item(key, values=self._row_values(key, row))
-                if self._detail_row() is row:
-                    self._refresh_details()
-
-    def _check_context(self):
-        return (self.search_var.get().strip(), self.category_var.get(), self.state_filter.get(),
-                self._date_from, self._date_to, self.tags_and_name_only.get())
-
-    def _set_check_count(self):
-        self.checked_label.set(f"已勾选 {len(self._checked)} 项")
-        visible = [key for key, row in self._rows.items() if not row["is_dir"]]
-        complete = len(self._rows) < 300 or self._fully_checked_context == self._check_context()
-        checked = complete and visible and all(key in self._checked for key in visible)
-        self.tree.heading("checked", text="☑" if checked else "☐")
-
-    def _toggle_check_all(self):
-        if self.tree.heading("checked", "text") == "☑":
-            self._clear_checks()
-        else:
-            self._check_visible()
-
-    def _check_visible(self, limit=None):
-        paths = self._matching_files()
-        if paths is None:
-            return
         if limit is not None:
-            paths = paths[:limit]
-            self._clear_checks()
+            return rows[:limit]
+        return rows
+
+    def _status_for_row(self, row: dict):
+        key = _path_key(row["path"])
+        return map_file_status(
+            row,
+            is_reading=key in self._ai_reading,
+            is_ai_failed=key in self._ai_failed,
+            is_rate_limited=key in self._ai_rate_limited,
+        )
+
+    def _make_table_row(self, key: str, row: dict) -> TableRow:
+        sv = self._status_for_row(row)
+        kind = resolve_doc_type_family(row.get("path") or row.get("name", ""), row.get("category", ""))
+        manual = _as_list(row.get("manual_tags"))
+        ai = _as_list(row.get("ai_tags"))
+        all_tags = manual + ai
+        tag_text = "，".join(all_tags[:3]) + ("…" if len(all_tags) > 3 else "")
+        display_name = format_display_name(
+            row.get("name", ""),
+            has_manual_tags=bool(manual),
+            duplicate_count=int(row.get("duplicate_count") or 0),
+        ).replace(" ✎", "")
+        folder = os.path.dirname(str(row.get("path") or ""))
+        return TableRow(
+            key=key,
+            kind=kind,
+            name=display_name,
+            status=sv.list_text,
+            tags=tag_text,
+            modified=_format_short_mtime(float(row.get("mtime") or 0.0)),
+            status_key=sv.code,
+            size=_format_size(int(row.get("size") or 0)),
+            folder=folder,
+        )
+
+    def _refresh_results(self, *, show_status: bool = True) -> bool:
+        self._cancel_search_job()
+        if self.db is None:
+            return False
+        if self._search_mode == 1 and not self._ai_enabled:
+            self._show_ai_disabled_empty()
+            return True
+        try:
+            all_rows = self._search_rows(limit=None)
+        except Exception as exc:
+            self._set_status(copy.SEARCH_ERROR.format(exc=exc), error=True)
+            return False
+
+        matched_ids: list[str] = []
+        matched_map: dict[str, dict] = {}
+        dup_counts: dict[str, int] = {}
+        for row in all_rows:
+            if row.get("is_dir"):
+                continue
+            key = _path_key(row["path"])
+            matched_ids.append(key)
+            matched_map[key] = row
+            dc = int(row.get("duplicate_count") or 0)
+            if dc > 0:
+                dup_counts[key] = dc
+
+        cleared = self.selection_vm.set_results(
+            matched_ids,
+            filter_signature=self._filter_signature(),
+            visible_limit=VISIBLE_LIMIT,
+            duplicate_counts=dup_counts,
+        )
+        self._matched_rows = matched_map
+
+        visible_ids = matched_ids[:VISIBLE_LIMIT]
+        self._rows = {key: matched_map[key] for key in visible_ids}
+        table_rows = [self._make_table_row(key, self._rows[key]) for key in visible_ids]
+        self.table.replace_rows(table_rows)
+        self._sync_table_selection_from_vm()
+
+        total = len(matched_ids)
+        shown = len(visible_ids)
+        if total > shown:
+            self.result_count_label.configure(text=copy.RESULT_COUNT_FMT.format(total=total, shown=shown))
         else:
-            self._fully_checked_context = self._check_context()
-        self._checked.update((_path_key(path), path) for path in paths)
-        for key in self._checked.keys() & self._rows.keys():
-            self.tree.set(key, "checked", "☑")
-        self._set_check_count()
+            self.result_count_label.configure(text=copy.RESULT_COUNT_EXACT_FMT.format(total=total))
 
-    def _clear_checks(self):
-        for key in self._checked.keys() & self._rows.keys():
-            self.tree.set(key, "checked", "☐")
-        self._checked.clear()
-        self._fully_checked_context = None
-        self._set_check_count()
+        if cleared:
+            self._show_toast(copy.BATCH_CLEARED_TOAST, duration_ms=3000)
 
-    def _toggle_check(self, key):
-        if key in self._rows and not self._rows[key]["is_dir"]:
-            if key in self._checked:
-                del self._checked[key]
-                self._fully_checked_context = None
+        self._clear_local_fallback_strip()
+        if self._search_mode == 0 and self._fallback_or_active:
+            DfBanner(self.local_fallback_strip, copy.SEARCH_FALLBACK_OR_HINT, kind="info").pack(fill="x")
+            self.local_fallback_strip.pack(fill="x", pady=(S(SPACE["xs"]), 0))
+
+        self._refresh_empty_state()
+        self._refresh_details()
+        self._refresh_batch_bar()
+
+        if show_status and not self._syncing and not self._ai_busy:
+            query = self.search_var.get().strip()
+            scope = _TYPE_TEXT.get(self.category_var.get(), copy.ALL_TYPES)
+            keyword = copy.SEARCH_KEYWORD.format(query=query) if query else ""
+            if not total:
+                self._set_status(copy.SEARCH_NO_RESULTS.format(scope=scope, keyword=keyword))
+            elif self._fallback_or_active:
+                self._set_status(copy.SEARCH_FALLBACK_OR_HINT)
             else:
-                self._checked[key] = self._rows[key]["path"]
-            self.tree.set(key, "checked", "☑" if key in self._checked else "☐")
-            self._set_check_count()
+                self._set_status(copy.SEARCH_RESULTS.format(scope=scope, keyword=keyword, rows_count=total))
+        return True
+
+    # ------------------------------------------------------------------
+    # Four empty states (handbook 4.1.9)
+    # ------------------------------------------------------------------
+    def _show_empty_state(self, icon_name: str, title: str, desc: str, actions) -> None:
+        self.table.pack_forget()
+        for child in self.empty_host.winfo_children():
+            child.destroy()
+        DfEmptyState(self.empty_host, icon_name, title, desc, actions=actions).pack(fill="both", expand=True)
+        self.empty_host.pack(fill="both", expand=True)
+
+    def _hide_empty_state(self) -> None:
+        self.empty_host.pack_forget()
+        if not self.table.winfo_manager():
+            self.table.pack(fill="both", expand=True)
+
+    def _show_ai_disabled_empty(self) -> None:
+        self._show_empty_state(
+            "lock",
+            copy.EMPTY_AI_TITLE,
+            copy.EMPTY_AI_DESC,
+            actions=[
+                (copy.EMPTY_AI_PRIMARY, self._open_settings),
+                (copy.EMPTY_AI_SECONDARY, lambda: AIPrivacyDialog(self.root, app_dir=self._app_dir())),
+            ],
+        )
+
+    def _refresh_empty_state(self) -> None:
+        if self._search_mode == 1 and not self._ai_enabled:
+            self._show_ai_disabled_empty()
+            return
+        if self._rows:
+            self._hide_empty_state()
+            return
+        if self._total_library_count == 0:
+            self._show_empty_state(
+                "folder",
+                copy.EMPTY_LIB_TITLE,
+                copy.EMPTY_LIB_DESC,
+                actions=[
+                    (copy.EMPTY_LIB_PRIMARY, self._open_library),
+                    (copy.EMPTY_LIB_SECONDARY, self._open_onboarding),
+                ],
+            )
+            return
+        query = self.search_var.get().strip()
+        if query:
+            actions = []
+            if self.tags_and_name_only.get():
+                actions.append((copy.EMPTY_SEARCH_INCLUDE_SUMMARY, self._enable_summary_search))
+            if self._ai_enabled:
+                actions.append((copy.EMPTY_SEARCH_TRY_AI, self._switch_to_ai_search_with_query))
+            self._show_empty_state(
+                "search",
+                copy.EMPTY_SEARCH_TITLE_FMT.format(query=query),
+                copy.EMPTY_SEARCH_DESC,
+                actions=actions,
+            )
+            return
+        type_label = _TYPE_TEXT.get(self.category_var.get(), copy.ALL_TYPES)
+        state_idx = _STATUS_CODES.index(self.state_filter.get()) if self.state_filter.get() in _STATUS_CODES else 0
+        scope_text = f"{type_label} · {_STATUS_LABELS[state_idx]}"
+        self._show_empty_state(
+            "filter",
+            copy.EMPTY_FILTER_TITLE,
+            copy.EMPTY_FILTER_DESC_FMT.format(scope=scope_text),
+            actions=[(copy.EMPTY_FILTER_CLEAR, self._clear_filters)],
+        )
+
+    def _enable_summary_search(self) -> None:
+        self.tags_and_name_only.set(False)
+        self._on_only_name_tags_toggle()
+
+    def _switch_to_ai_search_with_query(self) -> None:
+        self.mode_segmented.select(1)
+        self._ai_search()
+
+    def _clear_filters(self) -> None:
+        self._pick_type("all")
+        self.state_filter.set("all")
+        self._ai_preferred_category = ""
+        self._set_date_range("", "", refresh=False)
+        self._refresh_results()
+
+    def _filter_to_empty(self) -> None:
+        self.state_filter.set("empty")
+        self._refresh_results()
+
+    # ------------------------------------------------------------------
+    # Unified selection model & sticky bottom batch bar (4.1.4 / 4.1.5)
+    # ------------------------------------------------------------------
+    def _sync_table_selection_from_vm(self) -> None:
+        self._checked = {
+            key: self._matched_rows[key]["path"]
+            for key in self.selection_vm.checked_ids
+            if key in self._matched_rows
+        }
+        visible_checked = self.selection_vm.checked_ids & self.table.rows.keys()
+        self.table.set_checked(visible_checked, notify=False)
+        self.table.set_header_counts(len(self.selection_vm.checked_ids), len(self.selection_vm.matched_ids))
+        if self.selection_vm.focused_id in self.table.rows:
+            self.table.view(self.selection_vm.focused_id, notify=False)
+        else:
+            self.table.view(None, notify=False)
+
+    def _on_table_view(self, key: str | None) -> None:
+        if key is None:
+            self.selection_vm.focused_id = None
+        else:
+            self.selection_vm.focus_row(key)
+        self._refresh_details()
+
+    def _on_table_check(self, visible_checked: frozenset[str]) -> None:
+        hidden_checked = self.selection_vm.checked_ids - set(self.table.rows.keys())
+        self.selection_vm.checked_ids = set(hidden_checked) | set(visible_checked)
+        self._sync_table_selection_from_vm()
+        self._refresh_batch_bar()
+
+    def _on_table_open(self, key: str) -> None:
+        row = self._rows.get(key)
+        if row:
+            self._open_path(row["path"])
+
+    def _on_table_hover(self, key: str | None) -> None:
+        row = self._rows.get(key) if key else None
+        if row and row.get("path"):
+            folder = os.path.dirname(str(row["path"]))
+            self._hover_folder = folder
+            self.index_status.configure(text=copy.STATUSBAR_HOVER_FOLDER_FMT.format(folder=folder))
+        else:
+            self._hover_folder = ""
+            self.index_status.configure(text=copy.STATUSBAR_LIBRARY_FMT.format(total=self._total_library_count))
+
+    def _on_extra_columns_changed(self, cols: tuple[str, ...]) -> None:
+        self._extra_columns = tuple(cols)
+        self._update_config(extra_columns=list(cols))
+
+    def _on_check_menu_action(self, action: str) -> None:
+        if action == "visible":
+            self.selection_vm.select_visible()
+        elif action == "top_100":
+            self.selection_vm.clear_selection()
+            self.selection_vm.select_top_n(100)
+        elif action == "top_200":
+            self.selection_vm.clear_selection()
+            self.selection_vm.select_top_n(200)
+        elif action == "top_500":
+            self.selection_vm.clear_selection()
+            self.selection_vm.select_top_n(500)
+        elif action == "all_matched":
+            self.selection_vm.select_all_matched()
+        elif action == "clear":
+            self.selection_vm.clear_selection()
+        self._sync_table_selection_from_vm()
+        self._refresh_batch_bar()
+
+    def _on_table_context(self, menu: tk.Menu, _targets, clicked_key: str) -> None:
+        name_lookup = {k: r.get("name", k) for k, r in self._matched_rows.items()}
+        ctx = self.selection_vm.resolve_context_target(clicked_key, name_lookup=name_lookup)
+        paths = tuple(
+            self._matched_rows[k]["path"]
+            for k in ctx.target_ids
+            if k in self._matched_rows
+        )
+        if not paths:
+            return
+
+        menu.add_command(label=ctx.header_text, state="disabled")
+        menu.add_command(label=copy.DETAIL_OPEN, command=lambda ps=paths: [self._open_path(p) for p in ps[:5]])
+        if not ctx.is_batch:
+            menu.add_command(label=copy.DETAIL_OPEN_FOLDER, command=lambda p=paths[0]: self._reveal_path(p))
+            menu.add_command(label=copy.DETAIL_COPY_PATH, command=lambda p=paths[0]: self._copy_path(p))
+        menu.add_separator()
+        menu.add_command(label=copy.DETAIL_EDIT, command=lambda ps=paths: self._open_tag_dialog_for(ps))
+
+        ai_sub = flat_menu(menu)
+        for mode, label_text in (
+            ("smart", copy.AI_MENU_SMART),
+            ("coarse", copy.AI_MENU_FAST),
+            ("fine", copy.AI_MENU_FINE),
+            ("direct", copy.AI_MENU_DEEP),
+        ):
+            ai_sub.add_command(
+                label=label_text,
+                command=lambda m=mode, ps=paths: self._start_ai_flow(m, paths=ps),
+            )
+        menu.add_cascade(label=copy.BATCH_AI_ACTION, menu=ai_sub)
+        menu.add_separator()
+        menu.add_command(label=copy.BATCH_DELETE_ACTION, command=lambda ids=ctx.target_ids: self._open_delete_dialog_for_ids(ids))
+
+    def _refresh_batch_bar(self) -> None:
+        for child in self.batch_bar.winfo_children():
+            child.destroy()
+        summary = self.selection_vm.summary()
+        if summary.total_checked <= 0:
+            self.batch_bar.pack_forget()
+            return
+
+        if not self.batch_bar.winfo_manager():
+            self.batch_bar.pack(side="bottom", before=self.list_host, fill="x", pady=(S(SPACE["xs"]), 0))
+
+        row = tk.Frame(self.batch_bar, bg=C["bg.surface"], bd=0)
+        row.pack(fill="both", expand=True, padx=S(SPACE["s"]))
+
+        tk.Label(
+            row, text=summary.banner_text, bg=C["bg.surface"], fg=C["text.primary"],
+            font=font_tuple("bodyStrong"), bd=0,
+        ).pack(side="left", padx=(S(SPACE["xs"]), S(SPACE["s"])))
+
+        if summary.hidden_checked > 0:
+            DfButton(
+                row, copy.BATCH_VIEW_LIST, self._open_checked_list_dialog,
+                variant="link", size="sm", background=C["bg.surface"],
+            ).pack(side="left", padx=(0, S(SPACE["s"])))
+
+        checked_paths = tuple(self._checked.values())
+        if self._ai_enabled:
+            ai_btn = DfButton(
+                row, copy.BATCH_AI_ACTION,
+                lambda ps=checked_paths: self._start_ai_flow("smart", paths=ps),
+                variant="ai", size="sm", dropdown=True,
+            )
+            ai_btn.dropdown_command = lambda b=ai_btn, ps=checked_paths: self._popup_ai_menu(b, ps)
+            ai_btn.pack(side="left", padx=(0, S(SPACE["xs"])))
+        else:
+            locked_btn = DfButton(
+                row, copy.BATCH_AI_ACTION, self._show_ai_disabled_empty,
+                icon="lock", variant="secondary", size="sm",
+            )
+            locked_btn.pack(side="left", padx=(0, S(SPACE["xs"])))
+            tk.Label(
+                row, text=copy.AI_NOT_ENABLED_SHORT, bg=C["bg.surface"], fg=C["text.tertiary"],
+                font=font_tuple("caption"), bd=0,
+            ).pack(side="left", padx=(0, S(SPACE["s"])))
+
+        DfButton(
+            row, copy.BATCH_TAG_ACTION, lambda ps=checked_paths: self._open_tag_dialog_for(ps),
+            variant="secondary", size="sm",
+        ).pack(side="left", padx=(0, S(SPACE["xs"])))
+
+        DfButton(
+            row, copy.BATCH_DELETE_ACTION, self._confirm_removal,
+            variant="secondary", size="sm",
+        ).pack(side="left", padx=(0, S(SPACE["xs"])))
+
+        DfButton(
+            row, copy.BATCH_CLEAR_ACTION, lambda: self._on_check_menu_action("clear"),
+            variant="link", size="sm", background=C["bg.surface"],
+        ).pack(side="left", padx=(0, S(SPACE["xs"])))
+
+        if summary.duplicate_hint:
+            tk.Label(
+                row, text=summary.duplicate_hint, bg=C["bg.surface"], fg=C["text.secondary"],
+                font=font_tuple("caption"), anchor="w", bd=0,
+            ).pack(side="left", fill="x", expand=True, padx=(S(SPACE["s"]), 0))
+
+    def _popup_ai_menu(self, button: DfButton, paths: tuple[str, ...]) -> None:
+        menu = flat_menu(button)
+        for mode, label_text in (
+            ("smart", copy.AI_MENU_SMART),
+            ("coarse", copy.AI_MENU_FAST),
+            ("fine", copy.AI_MENU_FINE),
+            ("direct", copy.AI_MENU_DEEP),
+        ):
+            menu.add_command(label=label_text, command=lambda m=mode, ps=paths: self._start_ai_flow(m, paths=ps))
+        try:
+            menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+        finally:
+            menu.grab_release()
+        menu.bind("<Unmap>", lambda _e: menu.after_idle(menu.destroy))
+
+    def _open_checked_list_dialog(self) -> None:
+        items = [(k, self._matched_rows[k]["path"]) for k in self.selection_vm.delete_target_ids() if k in self._matched_rows]
+
+        def on_uncheck(key: str):
+            self.selection_vm.uncheck(key)
+            self._sync_table_selection_from_vm()
+            self._refresh_batch_bar()
+
+        CheckedListDialog(self.root, items, on_uncheck=on_uncheck, app_dir=self._app_dir())
+
+    def _on_escape(self, _event=None):
+        if self._drawer_open:
+            self._close_task_drawer()
+            return "break"
+        action = self.selection_vm.handle_escape()
+        if action == "cleared_selection":
+            self._sync_table_selection_from_vm()
+            self._refresh_batch_bar()
+        else:
+            self.search_var.set("")
+            self._active_ai_search = False
+            self._ai_preferred_category = ""
+            self._set_date_range("", "", refresh=False)
+            self._refresh_results()
         return "break"
 
-    def _check_click(self, event):
-        if self.tree.identify_region(event.x, event.y) == "cell" and self.tree.identify_column(event.x) == "#1":
-            key = self.tree.identify_row(event.y)
-            if key:
-                self.tree.focus_set()
-                self.tree.focus(key)
-                self.tree.selection_set(key)
-                return self._toggle_check(key)
+    def _shortcut_edit_tags(self, _event=None):
+        ids = self.selection_vm.delete_target_ids()
+        paths = tuple(self._matched_rows[k]["path"] for k in ids if k in self._matched_rows)
+        if paths:
+            self._open_tag_dialog_for(paths)
+        return "break"
 
-    def _detail_row(self):
-        focus = self.tree.focus()
-        if focus in self.tree.selection():
-            return self._rows.get(focus)
-        return self._selected_row()
+    # ------------------------------------------------------------------
+    # Detail panel sync
+    # ------------------------------------------------------------------
+    def _detail_row(self) -> dict | None:
+        fid = self.selection_vm.focused_id
+        if fid and fid in self._matched_rows:
+            return self._matched_rows[fid]
+        return None
 
-    def _refresh_details(self):
+    def _refresh_details(self) -> None:
         row = self._detail_row()
-        badge = ""
-        if row:
-            _, kind, state, *_ = self._row_values(_path_key(row["path"]), row)
-            badge = f"{kind}  ·  {state}"
-        copies = self.db.duplicate_paths(row["content_hash"], row["path"]) if row and row.get("duplicate_count") else ()
-        self.details.show(row, badge, copies)
-
-    def _detail_action(self, action):
-        row = self._detail_row()
-        if row:
-            action(row=row)
-
-    def _selected_row(self) -> Optional[dict]:
-        sel = self.tree.selection()
-        if not sel:
-            return None
-        return self._rows.get(sel[0])
-
-    def _selected_rows(self) -> List[dict]:
-        return [self._rows[i] for i in self.tree.selection() if i in self._rows]
-
-    # ------------------------------------------------------------------ #
-    # 打开 / 定位 / 标签
-    # ------------------------------------------------------------------ #
-    def _open_selected(self, event=None, *, row=None) -> None:
-        if event is not None and event.num == 1 and self.tree.identify_column(event.x) == "#1":
+        if row is None:
+            self.details.show(None)
             return
-        rows = [row] if row is not None else self._selected_rows()
-        if not rows:
-            return
-        for row in rows:
-            path = str(row.get("path") or "")
-            if not path:
-                continue
+        key = _path_key(row["path"])
+        sv = self._status_for_row(row)
+        copies = ()
+        if self.db is not None and row.get("duplicate_count"):
             try:
-                os.startfile(path)  # noqa: S606 - Windows 专用
-            except FileNotFoundError:
-                self._set_status(f"文件不存在：{path}", error=True)
-            except OSError as exc:
-                self._set_status(f"打开失败：{exc}", error=True)
+                copies = tuple(self.db.duplicate_paths(row.get("content_hash", ""), row["path"]))
+            except Exception:
+                copies = ()
+        self.details.show(
+            row,
+            sv,
+            copies,
+            ai_enabled=self._ai_enabled,
+            failure_reason=self._last_failure_reason.get(key, ""),
+        )
 
-    def _reveal_selected(self, *, row=None) -> None:
-        row = row if row is not None else self._selected_row()
-        if not row:
+    # ------------------------------------------------------------------
+    # File actions: open / reveal / copy / tag
+    # ------------------------------------------------------------------
+    def _open_path(self, path: str) -> None:
+        if not path:
             return
-        path = str(row.get("path") or "")
+        try:
+            os.startfile(path)
+        except FileNotFoundError:
+            self._set_status(copy.FILE_MISSING.format(path=path), error=True)
+        except OSError as exc:
+            self._set_status(copy.OPEN_ERROR.format(exc=exc), error=True)
+
+    def _reveal_path(self, path: str) -> None:
         if not path:
             return
         try:
@@ -930,137 +1652,149 @@ class DocFinderApp:
             else:
                 subprocess.Popen(["explorer", "/select,", path])
         except OSError as exc:
-            self._set_status(f"定位失败：{exc}", error=True)
+            self._set_status(copy.REVEAL_ERROR.format(exc=exc), error=True)
 
-    def _edit_tags_selected(self, *, row=None) -> None:
-        rows = [row] if row is not None else self._selected_rows()
-        if not rows:
+    def _copy_path(self, path: str) -> None:
+        if not path:
             return
-        paths = [str(r.get("path") or "") for r in rows if r.get("path")]
-        if not paths:
+        self.root.clipboard_clear()
+        self.root.clipboard_append(path)
+        self._show_toast(copy.DETAIL_PATH_COPIED, duration_ms=2000)
+
+    def _open_data_folder(self) -> None:
+        folder = os.path.dirname(self._config_path())
+        os.makedirs(folder, exist_ok=True)
+        self._reveal_path(folder)
+
+    def _open_tag_dialog_for(self, paths: Iterable[str]) -> None:
+        target_paths = [str(p) for p in paths if p]
+        if not target_paths:
             return
         try:
             from ui.tag_dialog import show_tag_dialog
         except Exception as exc:
-            self._set_status(f"标签弹窗不可用：{exc}", error=True)
+            self._set_status(copy.TAG_WINDOW_ERROR.format(exc=exc), error=True)
             return
         if self._tag_dialog_busy:
             return
         self._tag_dialog_busy = True
         try:
-            show_tag_dialog(paths, self.db_path, master=self.root)
+            show_tag_dialog(target_paths, self.db_path, master=self.root)
         except Exception as exc:
-            self._set_status(f"打标失败：{exc}", error=True)
+            self._set_status(copy.TAG_FILES_ERROR.format(exc=exc), error=True)
             return
         finally:
             self._tag_dialog_busy = False
         self._index_changed()
 
-    def _confirm_removal(self):
+    # ------------------------------------------------------------------
+    # Safe delete flow (handbook 4.6)
+    # ------------------------------------------------------------------
+    def _confirm_removal(self) -> None:
         if self._removing or self.db is None or refocus(self._remove_dialog):
             return
-        paths = tuple(self._checked.values()) or tuple(
-            row["path"] for row in self._selected_rows() if not row["is_dir"]
-        )
-        if not paths:
-            owned_message(self.root, messagebox.showinfo, "删除所选", "请先勾选要删除的文件")
+        scope = self.selection_vm.delete_scope()
+        if not scope.target_ids:
+            owned_message(self.root, messagebox.showinfo, copy.REMOVE_SELECTED_FILES, copy.REMOVE_SELECTION_REQUIRED)
             return
-        dialog = self._remove_dialog = tk.Toplevel(self.root)
-        dialog.transient(self.root)
-        dialog.title("确认删除所选文件")
-        dialog.geometry("630x340")
-        dialog.resizable(False, False)
-        apply_window_icon(dialog, self._app_dir())
-        body = ttk.Frame(dialog, padding=16)
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, text=f"确认处理所选的 {len(paths)} 个文件？",
-                  font=_FONT_TITLE).pack(anchor="w")
-        footer = ttk.Frame(body)
-        footer.pack(side="bottom", fill="x")
-        cancel = ttk.Button(footer, text="取消", command=dialog.destroy)
-        cancel.pack(side="right")
-        for label, recycle in (("仅从资料库移除", False), ("连同原文件移至回收站", True)):
-            ttk.Button(footer, text=label,
-                       command=lambda choice=recycle: self._start_removal(dialog, paths, choice)
-                       ).pack(side="left", padx=(0, 8))
-        ttk.Label(body, text="仅移除：文件留在原位置。移至回收站：原路径将失去该文件。"
-                  "如果 Windows 提示要永久删除，请取消该提示。",
-                  wraplength=580).pack(anchor="w", pady=8)
-        listing = ScrolledText(body, height=5, wrap="word", font=_FONT_SM)
-        listing.pack(fill="both", expand=True, pady=(0, 10))
-        listing.insert("1.0", "\n".join(paths))
-        listing.configure(state="disabled")
-        dialog.bind("<Escape>", lambda _event: dialog.destroy())
-        dialog.grab_set()
-        front_dialog(dialog)
-        cancel.focus_set()
+        self._open_delete_dialog_for_ids(scope.target_ids)
 
-    def _start_removal(self, dialog, paths, recycle):
-        dialog.destroy()
+    def _open_delete_dialog_for_ids(self, target_ids: Iterable[str]) -> None:
+        ids = tuple(target_ids)
+        paths = tuple(self._matched_rows[k]["path"] for k in ids if k in self._matched_rows)
+        dup_paths: list[str] = []
+        if self.db is not None:
+            for k in ids:
+                row = self._matched_rows.get(k)
+                if row and row.get("duplicate_count"):
+                    try:
+                        dup_paths.extend(self.db.duplicate_paths(row.get("content_hash", ""), row["path"]))
+                    except Exception:
+                        pass
+        self._open_delete_dialog(paths, duplicate_paths=dup_paths)
+
+    def _open_delete_dialog(self, paths: Iterable[str], *, duplicate_paths: Iterable[str] = ()) -> None:
+        target_paths = tuple(dict.fromkeys(str(p) for p in paths if p))
+        if not target_paths or self._removing or self.db is None:
+            return
+        self._remove_dialog = DeleteConfirmDialog(
+            self.root,
+            target_paths,
+            duplicate_paths=duplicate_paths,
+            on_confirm=self._execute_removal,
+            app_dir=self._app_dir(),
+        )
+
+    def _execute_removal(self, decision: DeleteDecision) -> None:
+        if not decision.paths or self.db is None:
+            return
         self._removing = True
-        self.remove_button.configure(state="disabled")
-        self._set_status("正在处理所选文件…", busy=True)
         owner = self.root.winfo_id()
+        task_rec = self.task_vm.submit_task("remove", copy.REMOVE_TASK, decision.paths)
+        self.task_vm.start_task(task_rec.task_id)
+        self._refresh_task_indicators()
 
         def worker():
             try:
-                removed, failed = remove_selected(self.db, paths, recycle=recycle, owner=owner)
+                removed, failed = remove_selected(self.db, decision.paths, recycle=decision.recycle, owner=owner)
             except Exception as exc:
-                removed, failed = [], [("批量操作", str(exc))]
-            self._post(self._removal_done, removed, failed, recycle)
+                removed, failed = [], [(copy.REMOVE_TASK, str(exc))]
+            self._post(self._removal_done, task_rec.task_id, removed, failed, decision.recycle)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _removal_done(self, removed, failed, recycle):
+    def _removal_done(self, task_id: str, removed: list[str], failed: list[tuple[str, str]], recycle: bool) -> None:
         self._removing = False
-        self.remove_button.configure(state="normal")
+        self.task_vm.complete_task(
+            task_id,
+            {"succeeded": len(removed), "failed": len(failed), "failures": failed},
+        )
         for path in removed:
-            self._checked.pop(_path_key(path), None)
-        self._fully_checked_context = None
+            self.selection_vm.uncheck(_path_key(path))
         self._index_changed()
-        summary = f"已移至回收站并移除 {len(removed)} 项" if recycle else f"已从资料库移除 {len(removed)} 项"
+
         if failed:
-            failure = f"{len(failed)} 项处理失败"
-            if removed:
-                self._set_status(f"{summary}，{failure}")
-            else:
-                self._set_status(failure, error=True)
-            window = tk.Toplevel(self.root)
-            window.transient(self.root)
-            window.title(failure)
-            window.geometry("650x380")
-            apply_window_icon(window, self._app_dir())
-            listing = ScrolledText(window, wrap="word", font=_FONT_SM)
-            listing.pack(fill="both", expand=True, padx=12, pady=12)
-            listing.insert("1.0", "\n\n".join(f"{path}\n{error}" for path, error in failed))
-            listing.configure(state="disabled")
-            ttk.Button(window, text="关闭", command=window.destroy).pack(pady=(0, 10))
-            front_dialog(window)
+            src = "recycle" if recycle else "remove"
+            failure_items = [classify_failure(p, err, source=src) for p, err in failed]
+            self.task_drawer.add_failures(failure_items)
+            msg = (
+                copy.DELETE_TOAST_RECYCLE_PARTIAL_FMT.format(removed=len(removed), failed=len(failed))
+                if recycle
+                else copy.DELETE_TOAST_LIBRARY_PARTIAL_FMT.format(removed=len(removed), failed=len(failed))
+            )
+            self._show_toast(msg, duration_ms=4500, action=(copy.STATUSBAR_VIEW, lambda: self._open_task_drawer("attention")))
+            self._set_status(msg, error=True)
         else:
-            self._set_status(summary)
+            msg = (
+                copy.DELETE_TOAST_RECYCLE_OK_FMT.format(removed=len(removed))
+                if recycle
+                else copy.DELETE_TOAST_LIBRARY_OK_FMT.format(removed=len(removed))
+            )
+            self._show_toast(msg, duration_ms=3000)
+            self._set_status(msg)
+        self._refresh_task_indicators()
 
-    def _show_context_menu(self, event) -> None:
-        row_id = self.tree.identify_row(event.y)
-        if row_id:
-            if row_id not in self.tree.selection():
-                self.tree.selection_set(row_id)
-            self.tree.focus(row_id)
-            self.menu.tk_popup(event.x_root, event.y_root)
+    def _remove_missing_from_library(self, paths: tuple[str, ...]) -> None:
+        if not paths or self.db is None:
+            return
+        self._execute_removal(DeleteDecision(recycle=False, paths=paths, include_duplicates=False))
 
-    # ------------------------------------------------------------------ #
-    # AI 搜
-    # ------------------------------------------------------------------ #
+    # ------------------------------------------------------------------
+    # AI search (handbook 4.1.3)
+    # ------------------------------------------------------------------
     def _ai_search(self) -> None:
         if self._ai_busy or not self._require_ai():
             return
         query = self.search_var.get().strip()
         if not query:
-            self._set_status("请先输入一句话描述，例如「上个月和华为签的合同」", error=True)
+            self._set_status(copy.AI_QUERY_REQUIRED, error=True)
             self.search_entry.focus_set()
             return
         self._ai_busy = True
-        self.ai_btn.configure(state="disabled", text="解析中…")
-        self._set_status("正在调用本机豆包 AI 解析查询…", busy=True)
+        self._last_ai_query = query
+        self._clear_ai_search_strip()
+        DfBanner(self.ai_search_strip, copy.AI_SEARCH_PARSING_BANNER, kind="ai").pack(fill="x")
+        self._set_status(copy.AI_QUERY_STARTING, busy=True)
 
         def worker() -> None:
             parsed = {}
@@ -1079,12 +1813,21 @@ class DocFinderApp:
 
     def _ai_search_done(self, query: str, parsed: dict, error: str) -> None:
         self._ai_busy = False
-        self.ai_btn.configure(text="AI 搜")
         self._refresh_ai_status()
         self._refresh_quota()
+        self._clear_ai_search_strip()
+
         if error:
-            self._refresh_results(show_status=False)
-            self._set_status(f"AI 解析失败（已退回普通搜索）：{error}", error=True)
+            DfBanner(
+                self.ai_search_strip,
+                copy.AI_SEARCH_FAIL_BANNER,
+                kind="danger",
+                actions=[
+                    (copy.AI_SEARCH_FALLBACK_LOCAL, lambda q=query: self._fallback_to_local_search(q)),
+                    (copy.AI_SEARCH_RETRY, self._ai_search),
+                ],
+            ).pack(fill="x")
+            self._set_status(copy.AI_QUERY_FALLBACK.format(error=error), error=True)
             return
 
         keywords = (
@@ -1099,228 +1842,577 @@ class DocFinderApp:
         else:
             keyword_text = str(keywords).strip()
 
-        category = str(parsed.get("category") or "").strip()
-        if category in _CATEGORY_TEXT:
-            self.category_var.set(category)
+        category = str(parsed.get("category") or "all").strip().lower()
+        category_explicit = bool(parsed.get("category_explicit", False))
+        if category_explicit and category in _TYPE_TEXT and category != "all":
+            self._pick_type(category)
+            self._ai_preferred_category = ""
+        else:
+            self._pick_type("all")
+            self._ai_preferred_category = category if (category in _TYPE_TEXT and category != "all") else ""
+        self._active_ai_search = True
+        self._set_sort_mode("relevance")
         if keyword_text:
             self.search_var.set(keyword_text)
-        # search_var 的 trace 会清空日期，这里在赋值之后再回填
-        self._date_from = str(parsed.get("date_from") or "").strip()
-        self._date_to = str(parsed.get("date_to") or "").strip()
+        self._set_date_range(
+            str(parsed.get("date_from") or "").strip(),
+            str(parsed.get("date_to") or "").strip(),
+            refresh=False,
+        )
         date_hint = f"{self._date_from} ~ {self._date_to}".strip(" ~")
-        note = f"AI 解析：{keyword_text or query}"
+
+        parts = []
+        if keyword_text:
+            parts.append(copy.AI_SEARCH_KEYWORD_PART_FMT.format(keywords=keyword_text))
         if date_hint:
-            note += f"（时间范围 {date_hint}）"
+            parts.append(copy.AI_SEARCH_DATE_PART_FMT.format(date_range=date_hint))
+        if category_explicit and category in _TYPE_TEXT and category != "all":
+            parts.append(copy.AI_SEARCH_TYPE_PART_FMT.format(label=_TYPE_TEXT[category]))
+        elif self._ai_preferred_category in _TYPE_TEXT:
+            parts.append(copy.AI_SEARCH_PREFERRED_TYPE_FMT.format(label=_TYPE_TEXT[self._ai_preferred_category]))
+
+        DfBanner(
+            self.ai_search_strip,
+            copy.AI_SEARCH_PARSED_FMT.format(summary=" · ".join(parts) or query),
+            kind="info",
+            actions=[
+                (copy.AI_SEARCH_EDIT_CONDITIONS, self._focus_search),
+                (copy.AI_SEARCH_SWITCH_LOCAL, lambda q=keyword_text or query: self._fallback_to_local_search(q)),
+            ],
+        ).pack(fill="x")
+
         if self._refresh_results(show_status=False):
-            self._set_status(f"{note}，命中 {len(self._rows)} 项")
+            self._set_status(copy.AI_QUERY_RESULTS.format(note=" · ".join(parts) or query, rows_count=len(self._rows)))
 
-    def _toggle_ai_tag(self, level):
-        if self._tag_stop is not None:
-            self._tag_stop.set()
-            button = self.ai_buttons[level]
-            button.configure(state="disabled", text="正在停止…")
-            self._set_status("等待当前批次或文档组完成后停止。", busy=True)
-        else:
-            self._start_ai_tag(level)
+    def _fallback_to_local_search(self, query: str) -> None:
+        self.search_var.set(query)
+        self.mode_segmented.select(0)
 
-    def _confirm_reread_all(self):
+    # ------------------------------------------------------------------
+    # AI organize flow via ai_planner + AIConfirmDialog + TaskCenterVM
+    # ------------------------------------------------------------------
+    def _build_records_for_paths(self, paths: Iterable[str]) -> list[dict]:
+        records = []
+        for path in paths:
+            key = _path_key(path)
+            row = self._matched_rows.get(key)
+            if row is None and self.db is not None:
+                row = self.db.get_item(path)
+            if row is None:
+                row = {"path": path, "name": os.path.basename(path), "ai_level": "none"}
+            rec = dict(row)
+            rec["is_reading"] = key in self._ai_reading
+            rec["ai_failed"] = key in self._ai_failed
+            rec["rate_limited"] = key in self._ai_rate_limited
+            rec["last_failed_mode"] = self._last_failed_mode.get(key, "")
+            records.append(rec)
+        return records
+
+    def _start_ai_flow(self, mode: str, *, paths: Iterable[str] | None = None,
+                       force_reread: bool = False, skip_confirm: bool = False) -> None:
+        if self.db is None:
+            return
+        if not self._ai_enabled:
+            self._show_ai_disabled_empty()
+            return
+        target_paths = tuple(paths) if paths is not None else tuple(self._checked.values())
+        if not target_paths:
+            if mode == "coarse":
+                target_paths = tuple(r["path"] for r in self._search_rows(pending_only=True) if not r.get("is_dir"))
+            if not target_paths:
+                owned_message(self.root, messagebox.showinfo, copy.AI_SELECT_FILES,
+                              copy.AI_SELECTION_REQUIRED.format(count=copy.BATCH_AI_ACTION))
+                return
+
+        cfg = load_config(self._config_path())
+        today_calls = int(self.quota.today().get("calls", 0))
+        records = self._build_records_for_paths(target_paths)
+        plan = build_ai_plan(
+            records,
+            mode=mode,
+            force_reread=force_reread,
+            skip_confirm_under_50=bool(cfg.get("ai_skip_confirm_under_50", False)) or skip_confirm,
+            ai_enabled=self._ai_enabled,
+            today_ai_calls=today_calls,
+        )
+
+        if plan.pending_deep_read and plan.total_to_send == 0:
+            items = [
+                classify_failure(p, "本地未提取到正文", source="ai", is_read_failed=True)
+                for p in plan.pending_deep_read
+            ]
+            self.task_drawer.add_failures(items)
+
+        if plan.confirm_required and not skip_confirm:
+            dialog = AIConfirmDialog(
+                self.root,
+                plan,
+                today_calls=today_calls,
+                on_open_credits=self._open_credits,
+                app_dir=self._app_dir(),
+            )
+            self.root.wait_window(dialog)
+            if dialog.confirmed_plan is None:
+                return
+            if dialog.remember_skip_var.get() and plan.allow_remember_skip_confirm:
+                self._update_config(ai_skip_confirm_under_50=True)
+            plan = dialog.confirmed_plan
+
+        if plan.total_to_send <= 0:
+            if plan.pending_deep_read:
+                self._open_task_drawer("attention", filter_category=CAT_READ_FAILED)
+            else:
+                self._show_toast(copy.AI_CONFIRM_NOTHING_TO_SEND)
+            return
+
+        self._enqueue_plan(plan)
+
+    def _enqueue_plan(self, plan: AIPlan) -> None:
+        if plan.pending_deep_read:
+            items = [
+                classify_failure(p, "本地未提取到正文", source="ai", is_read_failed=True)
+                for p in plan.pending_deep_read
+            ]
+            self.task_drawer.add_failures(items)
+
+        batches = (
+            ("coarse", (*plan.coarse_items, *plan.retry_coarse_items)),
+            ("fine", (*plan.fine_items, *plan.retry_fine_items)),
+            ("direct", plan.direct_items),
+        )
+        enqueued_any = False
+        for level, paths in batches:
+            if not paths:
+                continue
+            title = f"{_AI_NAMES[level]} {len(paths):,} 个文件"
+            rec = self.task_vm.submit_task(level, title, paths)
+            self._pending_task_queue.append((rec.task_id, paths, level))
+            enqueued_any = True
+
+        if enqueued_any:
+            if self._tag_stop is not None:
+                self._show_toast(copy.TASK_QUEUED_TOAST)
+            else:
+                self._pump_next_ai_task()
+            self._refresh_task_indicators()
+
+    def _pump_next_ai_task(self) -> None:
+        if self._tag_stop is not None or not self._pending_task_queue:
+            return
+        task_id, paths, level = self._pending_task_queue.popleft()
+        self._start_ai_tag(level, paths=list(paths), task_id=task_id)
+
+    def _confirm_reread_all(self) -> None:
         if self._tag_stop is not None or self.db is None or not self._require_ai():
             return
         owner = self._settings_win if self._settings_win and self._settings_win.winfo_exists() else self.root
         paths = [row["path"] for row in self.db.search(limit=None) if not row["is_dir"]]
         if not paths:
-            owned_message(owner, messagebox.showinfo, "全量重跑精读", "资料库暂无可精读文件。")
+            owned_message(owner, messagebox.showinfo, copy.REREAD_ALL_TITLE, copy.REREAD_NO_FILES)
             return
-        if owned_message(owner, messagebox.askyesno, "按 V2.7 新规则全量重跑精读",
-                         f"将处理资料库中全部 {len(paths)} 个文件，更新 AI 摘要和 AI 标签，"
-                         "保留手动标签。此操作会消耗豆包额度，是否继续？"):
+        if owned_message(owner, messagebox.askyesno, copy.REREAD_ALL_TITLE,
+                         copy.REREAD_CONFIRM_COUNT.format(paths_count=len(paths))):
             self._start_ai_tag("fine", paths=paths)
 
-    def _start_ai_tag(self, level, *, paths=None):
+    def _start_ai_tag(self, level: str, *, paths: list[str] | None = None, task_id: str | None = None) -> None:
         from core.library import ai_tag_documents
 
         if self._tag_stop is not None or self.db is None or not self._require_ai():
             return
         name = _AI_NAMES[level]
-        paths = list(self._checked.values()) if paths is None else paths
-        if level != "coarse" and not paths:
-            owned_message(self.root, messagebox.showinfo, "请选择文档",
-                          f"请先勾选要{name[3:]}的文件，或点击列表第一列的表头。")
-            return
+        paths = list(self._checked.values()) if paths is None else list(paths)
         if not paths:
-            paths = self._matching_files(pending_only=True)
-            if paths is None:
+            if level == "coarse":
+                paths = [r["path"] for r in self._search_rows(pending_only=True) if not r.get("is_dir")]
+            if not paths:
+                self._set_status(copy.FAST_NO_PENDING_FILES)
                 return
-        if not paths:
-            self._set_status("当前筛选没有可以粗读的未总结文件。")
-            return
+
+        if task_id is None:
+            rec = self.task_vm.submit_task(level, f"{name} {len(paths):,} 个文件", paths)
+            task_id = rec.task_id
+        self.task_vm.start_task(task_id)
+        self._active_task_id = task_id
 
         cli = load_config(self._config_path()).get("doubao_exe")
         stop = self._tag_stop = threading.Event()
         self._tag_level = level
-        for key, button in self.ai_buttons.items():
-            if key == level:
-                button.configure(text=f"停止{name}")
-            else:
-                button.configure(state="disabled")
-        self.feedback.begin(f"准备{name}，选中 {len(paths)} 个文件。")
-        self._set_status(f"正在准备{name}…", busy=True)
+        self.feedback.begin(copy.PREPARE_AI_COUNT.format(name=name, paths_count=len(paths)))
+        self._set_status(copy.PREPARE_AI.format(name=name), busy=True)
+        self._refresh_task_indicators()
 
         def worker():
             failures = []
-            done = 0
+            done = failure_count = 0
             error = ""
+            complete_summary = {}
 
             def on_item(path, meta, item_error):
-                nonlocal done
+                nonlocal done, failure_count
                 usage.files += 1
                 if item_error is not None:
-                    failures.append((path, item_error))
+                    failure_count += 1
+                    if len(failures) < 200:
+                        failures.append((path, item_error[:1200]))
                 elif meta is not None:
                     done += 1
-                self._post(self._ai_tag_item_done, path, item_error)
+                self._post_ai(self._ai_tag_item_done, path, item_error)
+
+            def on_complete(summary):
+                nonlocal complete_summary
+                complete_summary = dict(summary or {})
 
             try:
                 with self.quota.task(level, allowed=lambda: ai_allowed(self._config_path())) as usage:
                     ai_tag_documents(
                         self.db, paths, cli, force=True, ai_level=level, cancelled=stop.is_set,
-                        on_start=lambda group: self._post(self._ai_tag_started, group),
+                        failure_limit=0,
+                        on_start=lambda group: self._post_ai(self._ai_tag_started, group),
                         on_item=on_item,
-                        on_progress=lambda *state: self._post(self._ai_progress, *state),
-                        on_grouped=lambda count: self._post(self.feedback.set_grouped, count),
-                        on_log=lambda line: self._post(self.feedback.write, line),
+                        on_progress=lambda *state: self._post_ai(self._ai_progress, *state),
+                        on_grouped=lambda count: self._post_ai(self.feedback.set_grouped, count),
+                        on_log=lambda line: self._post_ai(self._pending_ai_logs.append, line),
+                        on_complete=on_complete,
                     )
             except DoubaoError as exc:
                 error = str(exc)
             except Exception as exc:
                 error = str(exc)
-            self._post(self._ai_tag_finished, done, failures, stop.is_set(), error)
+            self._post_ai(
+                self._ai_tag_finished, done, failures, stop.is_set(), error, failure_count, complete_summary,
+            )
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _ai_tag_started(self, group):
+    def _ai_tag_started(self, group) -> None:
         for path in group:
             key = _path_key(path)
             self._ai_failed.discard(key)
+            self._ai_rate_limited.discard(key)
             self._ai_reading.add(key)
-            self._refresh_ai_row(path)
-        if not self._tag_stop.is_set():
-            self._set_status(f"AI 正在阅读 {os.path.basename(group[0])}", busy=True)
+            if key in self._rows:
+                self._pending_row_refreshes[key] = path
+        if self._active_task_id and group:
+            active = self.task_vm.active_task
+            if active is not None:
+                self.task_vm.update_progress(self._active_task_id, active.done, active.total, group[0])
+        if self._tag_stop is not None and not self._tag_stop.is_set() and group:
+            self._set_status(copy.AI_READING_FILE.format(count=os.path.basename(group[0])), busy=True)
 
-    def _ai_tag_item_done(self, path, error):
+    def _ai_tag_item_done(self, path: str, error: str | None) -> None:
         key = _path_key(path)
         self._ai_reading.discard(key)
         self._ai_failed.discard(key)
+        self._ai_rate_limited.discard(key)
         if error:
-            self._ai_failed.add(key)
-            self.feedback.write(f"{os.path.basename(path)}：{error}")
-        self._refresh_ai_row(path)
+            level = self._tag_level or "fine"
+            item = classify_failure(path, error, source="ai", last_ai_mode=level)
+            self._last_failed_mode[key] = level
+            self._last_failure_reason[key] = item.plain_reason
+            if item.category == "rate_limited":
+                self._ai_rate_limited.add(key)
+            elif item.category == "ai_failed":
+                self._ai_failed.add(key)
+            self._pending_ai_logs.append(f"{os.path.basename(path)}：{error}")
+        if key in self._rows:
+            self._pending_row_refreshes[key] = path
 
-    def _ai_progress(self, done, total, part, parts):
-        self.feedback.set_progress(done, total, part, parts, "批")
+    def _ai_progress(self, done: int, total: int, part: int, parts: int) -> None:
+        self._pending_progress_state = (done, total, part, parts)
+        if self._active_task_id:
+            active = self.task_vm.active_task
+            cur = active.current_item if active else ""
+            self.task_vm.update_progress(self._active_task_id, done, total, cur)
         if done:
-            self._refresh_overview()
+            self._pending_overview_refresh = True
             if self.state_filter.get() in ("none", "coarse", "fine", "read_failed", "empty"):
-                self._refresh_results(show_status=False)
+                self._pending_results_refresh = True
 
-    def _ai_tag_finished(self, done, failures, stopped, error):
-        name = _AI_NAMES[self._tag_level]
-        self._tag_stop = self._tag_level = None
+    def _ai_tag_finished(self, done: int, failures, stopped: bool, error: str,
+                         failure_count=None, complete_summary=None) -> None:
+        self._flush_pending_progress()
+        if self._pending_ai_logs:
+            self.feedback.write_many(self._pending_ai_logs)
+            self._pending_ai_logs.clear()
+        failure_count = len(failures) if failure_count is None else failure_count
+        self._pending_row_refreshes.clear()
+        self._pending_overview_refresh = False
+        self._pending_results_refresh = False
+        self._pending_progress_state = None
+        level = self._tag_level or "fine"
+        name = _AI_NAMES.get(level, copy.AI_FINE_NAME)
+        task_id = self._active_task_id
+        self._tag_stop = self._tag_level = self._active_task_id = None
         self._ai_reading.clear()
-        for level, button in self.ai_buttons.items():
-            button.configure(text=_AI_NAMES[level])
         self.feedback.finish()
-        self._refresh_results(show_status=False)
-        self._refresh_overview()
-        summary = f"{name}{'已停止' if stopped else '结束'} · 完成 {done} 项，失败 {len(failures)} 项"
-        self._set_status(RATE_LIMIT_MESSAGE if error.startswith(RATE_LIMIT_MESSAGE) else summary,
-                         error=bool(failures or error))
+        self._pending_results_refresh = True
+        self._pending_overview_refresh = True
+
+        rate_limited = bool(error.startswith(RATE_LIMIT_MESSAGE))
+        if task_id:
+            summary_payload = dict(complete_summary or {})
+            summary_payload.setdefault("succeeded", done)
+            summary_payload.setdefault("failed", failure_count)
+            summary_payload.setdefault("failures", failures)
+            summary_payload.setdefault("stopped", stopped)
+            summary_payload.setdefault("error", error)
+            summary_payload.setdefault("rate_limited", rate_limited)
+            self.task_vm.complete_task(task_id, summary_payload)
+
+        if failures:
+            failure_items = [classify_failure(p, err, source="ai", last_ai_mode=level) for p, err in failures]
+            self.task_drawer.add_failures(failure_items)
+
+        summary = copy.AI_TASK_SUMMARY.format(
+            name=name,
+            count=copy.AI_STOPPED if stopped else copy.AI_FINISHED,
+            done=done,
+            failure_count=failure_count,
+        )
         self.feedback.write(summary)
         if error:
             self.feedback.write(error)
-        if failures or error:
-            from tkinter.scrolledtext import ScrolledText
+        self._set_status(copy.AI_RATE_LIMIT if rate_limited else summary, error=bool(failures or error))
 
-            if refocus(getattr(self, "_ai_error_win", None)):
-                self._ai_error_win.destroy()
-            window = self._ai_error_win = tk.Toplevel(self.root)
-            window.transient(self.root)
-            apply_window_icon(window, self._app_dir())
-            window.title("AI 读取失败详情")
-            window.geometry("740x420")
-            ttk.Label(window, text=summary, padding=10).pack(anchor="w")
-            details = ScrolledText(window, wrap="word", font=_FONT_SM)
-            details.pack(fill="both", expand=True, padx=10)
-            reports = [f"{path}\n{detail}" for path, detail in failures]
-            if error:
-                reports.insert(0, error)
-            details.insert("1.0", "\n\n".join(reports))
-            details.configure(state="disabled")
-            ttk.Button(window, text="关闭", command=window.destroy).pack(pady=8)
-            front_dialog(window)
+        toast_msg = copy.TASK_DONE_TOAST_FMT.format(succeeded=done, failed=failure_count)
+        action = (copy.STATUSBAR_VIEW, lambda: self._open_task_drawer("attention" if failure_count else "progress"))
+        self._show_toast(toast_msg, duration_ms=4000, action=action)
 
+        self._refresh_task_indicators()
+        if not stopped and not rate_limited:
+            self._pump_next_ai_task()
+
+    def _stop_active_task(self, _task_id: str) -> None:
+        if self._tag_stop is not None:
+            self._tag_stop.set()
+            self._set_status(copy.AI_STOP_HINT, busy=True)
+
+    def _resume_task(self, task_id: str) -> None:
+        payload = self.task_vm.build_resume_payload(task_id)
+        if not payload:
+            return
+        kind = payload["kind"]
+        paths = payload["paths"]
+        if kind in ("coarse", "fine", "direct") and paths:
+            self._start_ai_flow(kind, paths=paths)
+
+    def _view_task_result(self, task: TaskRecord) -> None:
+        if task.failed > 0:
+            self._open_task_drawer("attention")
+        else:
+            self._open_task_drawer("logs")
+
+    def _retry_failed_ai_items(self, items: tuple[FailureItem, ...]) -> None:
+        """Retry AI failures using their original mode — never auto-upgrading to deep read."""
+        by_mode: dict[str, list[str]] = {}
+        for item in items:
+            mode = item.last_ai_mode if item.last_ai_mode in ("coarse", "fine") else "fine"
+            by_mode.setdefault(mode, []).append(item.path)
+        for mode, paths in by_mode.items():
+            self._start_ai_flow(mode, paths=paths)
+
+    # ------------------------------------------------------------------
+    # Folder sync (handbook 4.1.2)
+    # ------------------------------------------------------------------
     def _sync_clicked(self) -> None:
         from core.scanner import sync_directories
 
         if self._syncing:
             return
         if self.db is None:
-            self._set_status("数据库未就绪，无法同步", error=True)
+            self._set_status(copy.SYNC_DATABASE_ERROR, error=True)
             return
         roots = load_config(self._config_path()).get("watch_dirs", [])
         if not roots:
-            self._set_status("请先在资料库管理中设置默认工作区。", error=True)
+            self._set_status(copy.SYNC_CONFIGURE_FOLDERS, error=True)
             return
         self._syncing = True
-        self.sync_btn.configure(state="disabled", text="同步中…")
-        self._set_status("正在同步默认工作区…", busy=True)
+        self.refresh_btn.set_text(copy.FILTER_REFRESHING_BTN)
+        self.refresh_btn.set_enabled(False)
+        rec = self.task_vm.submit_task("sync", copy.CHECK_FOLDER_CHANGES, total=len(roots))
+        self.task_vm.start_task(rec.task_id)
+        self._set_status(copy.SYNC_STARTING, busy=True)
+        self._refresh_task_indicators()
 
         def worker():
             result, error = {}, ""
             try:
                 if not any(os.path.isdir(root) for root in roots):
-                    raise OSError("默认工作区的目录均不可访问。")
+                    raise OSError(copy.SYNC_NO_ACCESSIBLE_FOLDERS)
                 result = sync_directories(self.db, roots)
             except Exception as exc:
                 error = str(exc)
             try:
                 self.db.record_sync(datetime.now().isoformat(timespec="seconds"), not error)
             except Exception as exc:
-                error = f"{error} 无法记录同步结果：{exc}".strip()
-            self._post(self._sync_done, result, error)
+                error = copy.SYNC_RECORD_ERROR.format(error=error, exc=exc).strip()
+            self._post(self._sync_done, rec.task_id, result, error)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _sync_done(self, result, error):
+    def _sync_done(self, task_id: str, result: dict, error: str) -> None:
         self._syncing = False
-        self.sync_btn.configure(state="normal", text="同步")
+        self.refresh_btn.set_text(copy.FILTER_REFRESH_BTN)
+        self.refresh_btn.set_enabled(True)
+        self.task_vm.complete_task(
+            task_id,
+            {"succeeded": int(result.get("updated", 0)), "error": error},
+        )
         self._refresh_results(show_status=False)
         self._refresh_overview()
         if error:
-            self._set_status(f"同步失败：{error}", error=True)
+            msg = copy.SYNC_ERROR.format(error=error)
+            self._set_status(msg, error=True)
+            self._show_toast(msg, duration_ms=4000)
             return
-        self._set_status(
-            f"同步完成，更新位置 {result['updated']} 项，移除索引 {result['removed']} 项。"
-            f"另发现 {result['new_documents']} 个未入库新文档，可在资料库管理入库"
+        msg = copy.SYNC_RESULT.format(
+            updated=result["updated"],
+            removed=result["removed"],
+            new_documents=result["new_documents"],
         )
+        self._set_status(msg)
+        self._show_toast(msg, duration_ms=4000)
 
-    # ------------------------------------------------------------------ #
-    # 托盘（Windows 原生零依赖 Shell_NotifyIconW）
-    # ------------------------------------------------------------------ #
+    # ------------------------------------------------------------------
+    # Event loop throttling & coalesced UI refresh (preserved from V2.7.4)
+    # ------------------------------------------------------------------
+    def _poll_data_version(self) -> None:
+        self._refresh_quota()
+        if self.db is not None:
+            try:
+                current = self.db.data_version()
+                if current != self._data_version and self._refresh_results(show_status=False):
+                    self._data_version = current
+                    self._refresh_overview()
+            except Exception as exc:
+                self._set_status(copy.LIBRARY_UPDATE_ERROR.format(exc=exc), error=True)
+        self._version_job = self.root.after(1500, self._poll_data_version)
+
+    def _poll_events(self) -> None:
+        if self._tray_quit_requested.is_set() or (
+            self._quit_requested is not None and self._quit_requested.is_set()
+        ):
+            self._tray_quit_requested.clear()
+            if self._quit_requested is not None:
+                self._quit_requested.clear()
+            self._quit()
+            if self._closed:
+                return
+        if self._show_requested is not None and self._show_requested.is_set():
+            self._show_requested.clear()
+            self._show_window()
+        deadline = time.monotonic() + 0.025
+        for _ in range(40):
+            try:
+                action, args = self._events.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                action(*args)
+            except Exception as exc:
+                self._set_status(copy.UPDATE_UI_ERROR.format(exc=exc), error=True)
+            if getattr(self, "_closed", False):
+                return
+            if time.monotonic() >= deadline:
+                break
+        try:
+            self._flush_pending_ui(deadline=deadline)
+        except Exception as exc:
+            self._set_status(copy.REFRESH_UI_ERROR.format(exc=exc), error=True)
+        if getattr(self, "_closed", False):
+            return
+        self._event_job = self.root.after(80, self._poll_events)
+
+    def _flush_pending_progress(self) -> None:
+        if self._pending_progress_state is not None:
+            done, total, part, parts = self._pending_progress_state
+            self._pending_progress_state = None
+            self.feedback.set_progress(done, total, part, parts, copy.BATCH_UNIT)
+            self._refresh_task_indicators()
+
+    def _flush_pending_ui(self, *, deadline=float("inf")) -> None:
+        if self._pending_ai_logs:
+            self.feedback.write_many(self._pending_ai_logs)
+            self._pending_ai_logs.clear()
+        self._flush_pending_progress()
+        now = time.monotonic()
+        if now >= deadline or now - self._last_ui_flush < 0.08:
+            return
+
+        if self._pending_results_refresh:
+            self._last_ui_flush = now
+            self._pending_results_refresh = False
+            if self._refresh_results(show_status=False):
+                self._pending_row_refreshes.clear()
+        elif self._pending_row_refreshes and self.db is not None:
+            self._last_ui_flush = now
+            keys = list(self._pending_row_refreshes)[:25]
+            rows = self.db.get_items_by_key([key for key in keys if key in self._rows])
+            detail_row = self._detail_row()
+            detail_key = _path_key(detail_row["path"]) if detail_row else None
+            need_detail = False
+            for key in keys:
+                if time.monotonic() >= deadline:
+                    break
+                self._pending_row_refreshes.pop(key, None)
+                row = rows.get(key)
+                if row is not None:
+                    row["duplicate_count"] = self._rows[key].get("duplicate_count", 0)
+                    self._rows[key] = row
+                    self._matched_rows[key] = row
+                    self.table.update_row(self._make_table_row(key, row))
+                    need_detail |= key == detail_key
+            if need_detail:
+                self._refresh_details()
+        if self._pending_overview_refresh and time.monotonic() < deadline:
+            self._last_ui_flush = time.monotonic()
+            self._pending_overview_refresh = False
+            self._refresh_overview()
+
+    def _post_ai(self, action, *args) -> None:
+        while not self._ai_event_slots.acquire(timeout=0.1):
+            if self._closed:
+                return
+
+        def deliver():
+            try:
+                action(*args)
+            finally:
+                self._ai_event_slots.release()
+
+        self._post(deliver)
+
+    def _post(self, action, *args) -> None:
+        self._events.put((action, args))
+
+    # ------------------------------------------------------------------
+    # Tray & window lifecycle (handbook 4.1.11)
+    # ------------------------------------------------------------------
     def _setup_tray(self) -> None:
+        if os.environ.get("DOCFINDER_HOST_TRAY") == "1":
+            # Native DocFinder.exe launcher owns the tray icon (so Windows 11 shows "DocFinder").
+            self._tray_ready = True
+            self._tray_icon = None
+            return
         if os.name == "nt":
             try:
                 from ui.win_tray import NativeWinTray
 
                 tray = NativeWinTray(
-                    tooltip="DocFinder · 左键搜索 / 右键菜单",
+                    tooltip=copy.TRAY_TOOLTIP,
                     on_open=lambda: self._post(self._show_window),
-                    on_quit=lambda: self._post(self._quit),
+                    on_quit=self._tray_quit_requested.set,
                     icon_path=self.icon_path,
                 )
                 if tray.start():
                     self._tray_icon = tray
                     self._tray_ready = True
+                    try:
+                        from ui.app_icon import promote_tray_icon
+
+                        self.root.after(1200, lambda: promote_tray_icon(self._app_dir()))
+                    except Exception:
+                        pass
                     return
             except Exception:
                 pass
@@ -1331,6 +2423,7 @@ class DocFinderApp:
         try:
             self.root.deiconify()
             self.root.state("normal")
+            center_window(self.root)
             self.root.lift()
             self.root.focus_force()
             self.search_entry.focus_set()
@@ -1339,48 +2432,98 @@ class DocFinderApp:
             pass
 
     def _on_close(self) -> None:
-        if not load_config(self._config_path()).get("close_to_tray", True):
+        cfg = load_config(self._config_path())
+        if not cfg.get("close_to_tray", True):
             self._quit()
             return
         if self._tray_ready:
+            if not cfg.get("first_tray_hint_shown", False):
+                self._update_config(first_tray_hint_shown=True)
+                self._show_toast(copy.FIRST_TRAY_TOAST, duration_ms=3500)
             self.root.withdraw()
-            self._set_status("已最小化到右下角托盘：左键直接搜索，右键可退出")
+            self._set_status(copy.TRAY_HIDDEN)
             return
         try:
             self.root.iconify()
-            self._set_status("已最小化到任务栏（Ctrl+Q 退出）")
+            self._set_status(copy.TASKBAR_MINIMIZED)
         except Exception:
             self.root.destroy()
 
-    def _quit(self) -> None:
+    def _quit(self, *, force_confirmed: bool = False) -> None:
         library = self._library_win
         library_busy = library is not None and library.winfo_exists() and library.stop is not None
-        if self._tag_stop is not None or self._syncing or library_busy or self._ai_busy or self._removing:
+        wizard = self._onboarding_win
+        login_stop = (wizard.login_stop if wizard is not None and wizard.winfo_exists() else None)
+        if login_stop is not None:
+            login_stop.set()
+
+        has_tasks = bool(
+            self._tag_stop is not None
+            or self._syncing
+            or library_busy
+            or self._ai_busy
+            or self._removing
+            or login_stop is not None
+        )
+        if has_tasks:
+            if self._tag_stop is not None and not force_confirmed and not getattr(self, "_quit_pending", False):
+                active = self.task_vm.active_task
+                msg = (
+                    copy.QUIT_CONFIRM_MSG_FMT.format(done=active.done, total=active.total)
+                    if active is not None
+                    else copy.QUIT_CONFIRM_GENERIC_MSG
+                )
+                sheet = DfConfirmSheet(
+                    self.root,
+                    copy.QUIT_CONFIRM_TITLE,
+                    msg,
+                    confirm_text=copy.QUIT_CONFIRM_STOP,
+                    confirm_variant="danger",
+                    app_dir=self._app_dir(),
+                )
+                self.root.wait_window(sheet)
+                if not sheet.result:
+                    return
             if self._tag_stop is not None:
                 self._tag_stop.set()
             if library_busy:
                 library._cancel()
-            self._set_status("等待当前后台操作结束后退出…", busy=True)
+            self._set_status(copy.EXIT_WAIT_TASKS, busy=True)
             if not getattr(self, "_quit_pending", False):
                 self._quit_pending = True
                 self._quit_job = self.root.after(160, self._wait_to_quit)
             return
+
         self._closed = True
-        for job in (self._version_job, self._event_job, self._onboarding_job,
-                    self._search_job, self._quit_job):
+        for job in (
+            self._version_job,
+            self._event_job,
+            self._onboarding_job,
+            self._search_job,
+            self._quit_job,
+        ):
             if job is not None:
-                self.root.after_cancel(job)
+                try:
+                    self.root.after_cancel(job)
+                except tk.TclError:
+                    pass
         self.root.destroy()
 
-    def _wait_to_quit(self):
+    def _wait_to_quit(self) -> None:
         self._quit_job = None
         self._quit_pending = False
-        self._quit()
+        self._quit(force_confirmed=True)
 
-    def _set_status(self, text: str, error: bool = False, *, busy=False) -> None:
-        icon, color = ("❌ ", _DANGER) if error else ("", _ACCENT) if busy else ("✅ ", _SUCCESS)
+    def _show_toast(self, text: str, *, duration_ms: int = 3000, action=None) -> None:
+        try:
+            if not self._closed and self.root.winfo_exists() and self.root.winfo_ismapped():
+                DfToast.show(self.root, text, duration_ms=duration_ms, action=action)
+        except tk.TclError:
+            pass
+
+    def _set_status(self, text: str, error: bool = False, *, busy: bool = False) -> None:
+        icon = copy.ERROR_PREFIX if error else "" if busy else copy.SUCCESS_PREFIX
         self.status_var.set(icon + text)
-        self.status_label.configure(fg=color)
 
     def run(self) -> None:
         try:
@@ -1397,14 +2540,15 @@ class DocFinderApp:
     def apply_startup_args(self, search_text: str = "", category: str = "all") -> None:
         if search_text:
             self.search_var.set(search_text)
-        if category in _CATEGORY_TEXT:
-            self.category_var.set(category)
+        if category in _TYPE_TEXT:
+            self._pick_type(category)
+        self._refresh_overview()
         self._refresh_results()
 
 
-def run_tray_app(db_path: Optional[str] = None, *, show_requested=None) -> None:
-    """全局入口：创建并运行托盘搜索应用。"""
-    app = DocFinderApp(db_path, show_requested=show_requested)
+def run_tray_app(db_path: Optional[str] = None, *, show_requested=None, quit_requested=None) -> None:
+    """Global entrypoint: create and run the main tray search app."""
+    app = DocFinderApp(db_path, show_requested=show_requested, quit_requested=quit_requested)
     app.apply_startup_args()
     app.run()
 

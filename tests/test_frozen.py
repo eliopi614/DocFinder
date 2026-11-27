@@ -24,23 +24,33 @@ class FrozenModeTests(unittest.TestCase):
         self.executable.touch()
 
     def test_source_and_frozen_root_resolution(self):
+        from core.config import DATA_DIR_POINTER_FILE, default_data_dir
+
         source = Path(__file__).resolve().parents[1]
         with patch.object(sys, "frozen", False, create=True):
             self.assertEqual(Path(get_app_dir()), source)
-            self.assertEqual(Path(main._db_path()), source / "data" / "docfinder.db")
         with patch.object(sys, "frozen", True, create=True), \
              patch.object(sys, "executable", str(self.executable)), \
              patch.object(sys, "_MEIPASS", str(self.root / "_internal"), create=True):
             self.assertEqual(Path(get_app_dir()), self.root)
+            # Without pointer or legacy data, defaults to standard %APPDATA%\DocFinder
+            expected_default = Path(default_data_dir())
             for default in (main._db_path, tray_app._default_db_path, tag_dialog._default_db_path):
-                self.assertEqual(Path(default()), self.root / "data" / "docfinder.db")
-            self.assertEqual(QuotaTracker().path, self.root / "data" / "ai_stats.json")
+                self.assertEqual(Path(default()), expected_default / "docfinder.db")
+            self.assertEqual(QuotaTracker().path, expected_default / "ai_stats.json")
+
+            # With installer pointer file data_dir.txt, resolves to pointed directory
+            pointed = self.root / "custom_data"
+            (self.root / DATA_DIR_POINTER_FILE).write_text(str(pointed) + "\n", encoding="utf-8")
+            for default in (main._db_path, tray_app._default_db_path, tag_dialog._default_db_path):
+                self.assertEqual(Path(default()), pointed / "docfinder.db")
+            self.assertEqual(QuotaTracker().path, pointed / "ai_stats.json")
             with patch.object(tag_dialog, "_show_tag_dialog") as show:
                 tag_dialog.show_tag_dialog([str(self.executable)])
-                self.assertEqual(Path(show.call_args.args[1]), self.root / "data" / "docfinder.db")
+                self.assertEqual(Path(show.call_args.args[1]), pointed / "docfinder.db")
             with patch.object(tag_dialog, "launch_batch_tag_dialog", return_value=[]) as launch:
                 self.assertEqual(main.cmd_tag([str(self.executable)]), 0)
-                self.assertEqual(Path(launch.call_args.args[1]), self.root / "data" / "docfinder.db")
+                self.assertEqual(Path(launch.call_args.args[1]), pointed / "docfinder.db")
 
     def test_frozen_gui_logs_work_directory_and_icon_stay_beside_exe(self):
         data = self.root / "data"

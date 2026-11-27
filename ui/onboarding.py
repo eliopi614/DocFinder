@@ -1,31 +1,39 @@
-"""Two-step setup wizard and settings for DocFinder."""
+"""Single-window onboarding and shared setup helpers for DocFinder."""
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import os
-import queue
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
-import threading
+import time
 import tkinter as tk
-import webbrowser
 from tkinter import messagebox, ttk
 
+from ui import copy_text as copy
+from ui.theme import COLORS as C, S, SIZES, font_tuple
+from ui.kit.dpi import set_window_size
+from ui.kit.widgets import DfButton, DfCard
+from ui.kit.feedback import DfBanner, DfProgress
+from ui.kit.scroll import DfScrollFrame
+from ui.kit.stepper import DfStepper
 from ui.app_icon import apply_window_icon
 from ui.dialog_focus import owned_message
-from ui.library_dialog import MODES, WorkspaceList, front_dialog
+from ui.library_dialog import front_dialog
 
-from core.config import get_app_dir, load_config, save_config
-from core.db import _path_key
-from core.library import iter_work_documents
-
-
-_PNG_PATH = re.compile(
-    r"""[A-Za-z]:[\\/][^\r\n"'<>|?*]*?\.png\b|\\\\[^\r\n"'<>|?*]*?\.png\b|["']([^"']+?\.png)["']|(?:^|\s)([^\s"'<>|]+?\.png)\b""",
-    re.IGNORECASE,
+from core.config import (
+    doubao_subprocess_env,
+    get_app_dir,
+    get_bundled_doubao_cli,
+    load_config,
+    save_config,
 )
+
+
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
@@ -39,55 +47,225 @@ def _cli_command(exe, *args):
     return [exe, *args], None
 
 
-def _run_png_login(exe, cwd, on_qr):
-    args, env = _cli_command(exe, "login", "--qr=png")
-    opened = False
-    last_line = ""
-    with subprocess.Popen(
-        args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=cwd, env=env,
-        text=True, encoding="utf-8", errors="replace",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    ) as proc:
-        expired = threading.Event()
+_QR_KEYWORDS = ("doubao", "qr", "login", "auth", "scan", "code")
+_QR_SKIP_DIRS = {"node_modules", ".git", "__pycache__", ".venv", "venv"}
 
-        def time_out():
-            if proc.poll() is None:
-                expired.set()
-                proc.kill()
 
-        timer = threading.Timer(180, time_out)
-        timer.daemon = True
-        timer.start()
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_QR_LIMIT = 4 * 1024 * 1024
+_PNG_END = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+
+
+def _plain_path(path, directory=False):
+    info = os.lstat(path)
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if expected(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return info
+    return None
+
+
+def _find_recent_qr_png(search_dirs: list[str], since_ts: float, max_depth: int = 2, *,
+                        complete=False) -> str | None:
+    newest_path = None
+    newest_mtime = since_ts
+    pending = [(os.path.abspath(base), 0, index == 0, False)
+               for index, base in enumerate(search_dirs) if base]
+    while pending:
+        directory, depth, primary, matching = pending.pop()
         try:
-            for line in proc.stdout:
-                line = _ANSI.sub("", line).strip()
-                if line:
-                    last_line = line
-                if opened:
-                    continue
-                for match in _PNG_PATH.finditer(line):
-                    candidate = match.group(1) or match.group(2) or match.group()
-                    path = os.path.abspath(os.path.join(cwd, candidate.strip()))
-                    if os.path.isfile(path):
-                        on_qr(path)
-                        opened = True
+            if not _plain_path(directory, directory=True):
+                continue
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        name = entry.name.lower()
+                        if depth < max_depth and name not in _QR_SKIP_DIRS and _plain_path(entry.path, directory=True):
+                            pending.append((entry.path, depth + 1, primary,
+                                            matching or any(key in name for key in _QR_KEYWORDS)))
+                            continue
+                        if not name.endswith(".png") or not (
+                            primary or matching or any(key in name for key in _QR_KEYWORDS)
+                        ):
+                            continue
+                        info = _plain_path(entry.path)
+                        if not info or not 200 < info.st_size <= _QR_LIMIT or info.st_mtime < newest_mtime:
+                            continue
+                        with open(entry.path, "rb") as png:
+                            if png.read(len(_PNG_MAGIC)) != _PNG_MAGIC:
+                                continue
+                            if complete:
+                                png.seek(-len(_PNG_END), os.SEEK_END)
+                                if png.read(len(_PNG_END)) != _PNG_END:
+                                    continue
+                            read_info = os.fstat(png.fileno())
+                            current = _plain_path(entry.path)
+                            if not current or not os.path.samestat(read_info, current):
+                                continue
+                        newest_path, newest_mtime = entry.path, info.st_mtime
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return newest_path
+
+
+class _LoginJob:
+    """Close a Windows Job Object to terminate the CLI and its descendants."""
+
+    def __enter__(self):
+        self.handle = None
+        if os.name != "nt":
+            return self
+
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
+                        ("flags", wintypes.DWORD), ("min_ws", ctypes.c_size_t),
+                        ("max_ws", ctypes.c_size_t), ("active_limit", wintypes.DWORD),
+                        ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD),
+                        ("scheduling", wintypes.DWORD)]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [("basic", BasicLimits), ("io", ctypes.c_uint64 * 6),
+                        ("memory", ctypes.c_size_t * 4)]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        kernel.QueryInformationJobObject.argtypes = (
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p)
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        self.kernel = kernel
+        self.handle = kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        limits = ExtendedLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            error = ctypes.WinError(ctypes.get_last_error())
+            self.close()
+            raise error
+        return self
+
+    def start(self, proc):
+        if self.handle is None:
+            return
+        if not self.kernel.AssignProcessToJobObject(self.handle, int(proc._handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        # The child is still suspended, so it cannot spawn outside the job.
+        resume = ctypes.WinDLL("ntdll").NtResumeProcess
+        resume.argtypes = (wintypes.HANDLE,)
+        resume.restype = ctypes.c_long
+        status = resume(int(proc._handle))
+        if status < 0:
+            raise OSError(copy.LOGIN_RESUME_ERROR.format(count=status & 4294967295))
+
+    def terminate_and_wait(self):
+        if not self.handle:
+            return
+
+        class Accounting(ctypes.Structure):
+            _fields_ = [("times", ctypes.c_int64 * 4), ("faults", wintypes.DWORD),
+                        ("total", wintypes.DWORD), ("active", wintypes.DWORD),
+                        ("terminated", wintypes.DWORD)]
+
+        if not self.kernel.TerminateJobObject(self.handle, 1):
+            return  # The kill-on-close limit remains in effect.
+        accounting = Accounting()
+        deadline = time.monotonic() + 3
+        while self.kernel.QueryInformationJobObject(
+            self.handle, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None
+        ) and accounting.active and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    def close(self):
+        if self.handle:
+            self.kernel.CloseHandle(self.handle)
+            self.handle = None
+
+    def __exit__(self, *_):
+        self.close()
+
+
+def _run_png_login(exe, cwd, on_qr, *, cancelled=None, timeout=180):
+    args, env = _cli_command(exe, "login", "--qr=png")
+    env = doubao_subprocess_env(env)
+    env.update(TEMP=cwd, TMP=cwd, TMPDIR=cwd)
+    deadline = time.monotonic() + timeout
+    opened = False
+
+    def publish_qr():
+        nonlocal opened
+        if opened:
+            return
+        found = _find_recent_qr_png([cwd], 0, complete=True)
+        if found:
+            try:
+                with open(found, "rb") as file:
+                    png = file.read(_QR_LIMIT + 1)
+            except OSError:
+                return
+            # A complete PNG ends in the empty IEND chunk and its fixed CRC.
+            if len(png) <= _QR_LIMIT and png.startswith(_PNG_MAGIC) and png.endswith(_PNG_END):
+                on_qr(png)
+                opened = True
+
+    if cancelled is not None and cancelled.is_set():
+        return -1, copy.LOGIN_CANCELLED
+    flags = (subprocess.CREATE_NEW_CONSOLE | 0x4) if os.name == "nt" else 0
+    startupinfo = None
+    if os.name == "nt":
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = 7  # SW_SHOWMINNOACTIVE: keep console minimized and unfocused
+    reason = ""
+    with _LoginJob() as job, tempfile.TemporaryFile(dir=cwd) as output:
+        with subprocess.Popen(args, cwd=cwd, env=env, creationflags=flags,
+                              startupinfo=startupinfo,
+                              stdout=output, stderr=subprocess.STDOUT) as proc:
+            try:
+                job.start(proc)
+                while proc.poll() is None:
+                    if cancelled is not None and cancelled.is_set():
+                        reason = copy.LOGIN_CANCELLED
                         break
-            code = proc.wait()
-        finally:
-            timer.cancel()
-        if expired.is_set():
-            return code, "二维码登录超时，请重新生成二维码。"
-        return code, last_line
+                    if time.monotonic() >= deadline:
+                        reason = copy.LOGIN_QR_TIMEOUT
+                        break
+                    publish_qr()
+                    try:
+                        proc.wait(timeout=min(0.2, max(0, deadline - time.monotonic())))
+                    except subprocess.TimeoutExpired:
+                        pass
+            finally:
+                job.terminate_and_wait()
+                job.close()
+                if proc.poll() is None:
+                    proc.kill()
+                code = proc.wait()
+            if not reason:
+                publish_qr()
+        output.seek(max(0, os.fstat(output.fileno()).st_size - 4096))
+        detail = _ANSI.sub("", output.read().decode("utf-8", errors="replace")).strip()
+    if not reason and code:
+        reason = copy.ENGINE_EXIT_CODE.format(code=code)
+    return code or (-1 if reason else 0), "\n".join(part for part in (reason, detail) if part)
 
 
 def discover_doubao_cli() -> str | None:
-    """Search common Windows locations and PATH for Doubao CLI (never matching desktop GUI)."""
-    candidates: list[str] = [
+    """Search bundled engine first, then common Windows locations and PATH (never desktop GUI)."""
+    candidates: list[str] = []
+    bundled = get_bundled_doubao_cli()
+    if bundled:
+        candidates.append(bundled)
+    candidates.extend([
         os.path.join(get_app_dir(), "bundled", "doubao_cli", "doubao.exe"),
         os.path.expandvars(r"%LOCALAPPDATA%\doubao_cli\app\current\doubao.exe"),
         os.path.expandvars(r"%APPDATA%\npm\doubao.cmd"),
         os.path.expandvars(r"%APPDATA%\npm\doubao.exe"),
-    ]
+    ])
     for name in ("doubao.exe", "doubao.cmd", "doubao"):
         found = shutil.which(name)
         if found:
@@ -117,14 +295,16 @@ def discover_doubao_cli() -> str | None:
 
 def _auth_status(exe):
     args, env = _cli_command(exe, "auth", "status")
-    result = subprocess.run(args, env=env, capture_output=True, timeout=15, encoding="utf-8",
+    env = doubao_subprocess_env(env)
+    result = subprocess.run(args, stdin=subprocess.DEVNULL, env=env, capture_output=True, timeout=15, encoding="utf-8",
                             errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     text = _ANSI.sub("", result.stdout + "\n" + result.stderr).casefold()
+    # Match provider response markers independently of the UI copy.
     if any(marker in text for marker in ("未登录", "尚未登录", "not logged in", "not authenticated", "unauthenticated")):
-        return False, "账号未登录，请点击「扫码登录豆包」。"
+        return False, copy.LOGIN_NOT_CONNECTED_HINT
     if result.returncode == 0 and any(marker in text for marker in ("登录成功", "已登录", "authenticated", "logged in")):
-        return True, "豆包账号已登录，可以进入下一步。"
-    return False, f"未能确认登录状态（退出码 {result.returncode}），请扫码登录后重试。"
+        return True, copy.LOGIN_CONNECTED_HINT
+    return False, copy.LOGIN_UNCONFIRMED_HINT.format(returncode=result.returncode)
 
 
 def _tray_settings_controls(parent, owner):
@@ -133,14 +313,14 @@ def _tray_settings_controls(parent, owner):
             from ui.app_icon import open_windows_tray_settings
 
             if open_windows_tray_settings() is False:
-                raise OSError("Windows 未能打开任务栏设置。")
+                raise OSError(copy.TASKBAR_SETTINGS_REJECTED)
         except Exception as exc:
-            owned_message(owner, messagebox.showwarning, "无法打开任务栏设置",
-                          f"可手动打开 Windows 设置 → 个性化 → 任务栏。\n{exc}")
+            owned_message(owner, messagebox.showwarning, copy.TASKBAR_SETTINGS_ERROR,
+                          copy.TASKBAR_SETTINGS_FALLBACK.format(exc=exc))
 
-    ttk.Button(parent, text="一键设置任务栏常驻显示", command=open_settings).pack(anchor="w", pady=(8, 2))
-    ttk.Label(parent, text="在系统设置中将 DocFinder 开关打开，即可常驻任务栏托盘。",
-              wraplength=490).pack(anchor="w")
+    DfButton(parent, text=copy.SETTINGS_TASKBAR_PIN, command=open_settings).pack(anchor="w", pady=(S(8), S(2)))
+    ttk.Label(parent, text=copy.TASKBAR_SETTINGS_HINT,
+              wraplength=S(490)).pack(anchor="w")
 
 
 def _shortcut_button(parent, owner):
@@ -150,29 +330,20 @@ def _shortcut_button(parent, owner):
 
             path = create_desktop_shortcut(owner.app_dir)
         except Exception as exc:
-            owned_message(owner, messagebox.showerror, "无法创建桌面快捷方式", str(exc))
+            owned_message(owner, messagebox.showerror, copy.DESKTOP_SHORTCUT_ERROR, str(exc))
         else:
-            owned_message(owner, messagebox.showinfo, "已创建桌面快捷方式",
-                          f"{path}\n双击 DocFinder 图标即可启动。")
+            owned_message(owner, messagebox.showinfo, copy.DESKTOP_SHORTCUT_CREATED,
+                          copy.DESKTOP_SHORTCUT_HINT.format(path=path))
 
-    return ttk.Button(parent, text="一键创建桌面快捷方式", command=create)
+    return DfButton(parent, text=copy.SETTINGS_DESKTOP_SHORTCUT, command=create)
 
 
 def _tick_checkbutton(parent, text, variable):
-    # Draw the indicator explicitly so Windows/Tk theme differences cannot substitute an X.
-    off = tk.PhotoImage(master=parent, width=16, height=16)
-    off.put("#66758A", to=(1, 1, 15, 15))
-    off.put("#FFFFFF", to=(2, 2, 14, 14))
-    on = off.copy()
-    on.put("#2563EB", to=(2, 2, 14, 14))
-    for x, y in ((4, 7), (5, 8), (6, 9), (7, 8), (8, 7), (9, 6), (10, 5), (11, 4)):
-        on.put("#FFFFFF", to=(x, y, x + 1, y + 2))
-    button = tk.Checkbutton(parent, text=text, variable=variable, indicatoron=False,
-                            image=off, selectimage=on, compound="left", anchor="w",
-                            background="#F0F0F0", activebackground="#F0F0F0",
-                            selectcolor="#F0F0F0", relief="flat", offrelief="flat",
-                            overrelief="flat", padx=2, pady=1)
-    button.indicator_images = (off, on)
+    # Keep the widget class used by settings clients and bind the ttk behavior.
+    button = ttk.Checkbutton(parent, class_="Checkbutton", style="Df.Page.TCheckbutton",
+                             text=text, variable=variable)
+    widget, _, toplevel, all_windows = button.bindtags()
+    button.bindtags((widget, "TCheckbutton", toplevel, all_windows))
     return button
 
 
@@ -186,10 +357,10 @@ def _run_setup_command(exe, *args, timeout, extra_path=None):
                                 errors="replace", timeout=timeout,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("操作超时，请检查网络或安装窗口后重试。") from exc
+        raise RuntimeError(copy.SETUP_OPERATION_TIMEOUT) from exc
     if result.returncode:
         detail = (result.stderr.strip() or result.stdout.strip())[-260:]
-        raise RuntimeError(detail or f"安装程序退出码 {result.returncode}")
+        raise RuntimeError(detail or copy.SETUP_INSTALLER_EXIT_CODE.format(returncode=result.returncode))
 
 
 def _find_npm():
@@ -231,27 +402,27 @@ def _find_or_install_cli(configured, progress):
     if not npm:
         winget = shutil.which("winget.exe") or shutil.which("winget")
         if not winget:
-            raise RuntimeError("电脑没有 npm 或 winget。请先安装 Node.js LTS，再点击「一键配置环境」。")
-        progress("正在用 winget 安装 Node.js LTS，请留意 Windows 安装提示…")
+            raise RuntimeError(copy.SETUP_NODE_REQUIRED)
+        progress(copy.SETUP_NODE_INSTALLING)
         try:
             _run_setup_command(winget, "install", "-e", "--id", "OpenJS.NodeJS.LTS",
                                "--accept-source-agreements", "--accept-package-agreements", timeout=600)
         except (OSError, RuntimeError) as exc:
-            raise RuntimeError(f"Node.js 自动安装失败。请手动安装 Node.js LTS 后重试。\n{exc}") from exc
+            raise RuntimeError(copy.SETUP_NODE_INSTALL_ERROR.format(exc=exc)) from exc
         npm = _find_npm()
         if not npm:
-            raise RuntimeError("Node.js 安装后仍未找到 npm。请重开 DocFinder，或确认 Node.js 已安装并重试。")
+            raise RuntimeError(copy.SETUP_NPM_NOT_FOUND)
     _refresh_node_path(npm)
-    progress("正在通过 npm 安装豆包工作 CLI…")
+    progress(copy.SETUP_ENGINE_INSTALLING)
     try:
         _run_setup_command(npm, "install", "-g", "@bytedance/doubao-cli",
                            "--registry=https://registry.npmjs.org/", timeout=300,
                            extra_path=os.path.dirname(npm))
     except (OSError, RuntimeError) as exc:
-        raise RuntimeError(f"豆包 CLI 安装失败。请检查网络后重试，或在设置中指定已安装的 CLI。\n{exc}") from exc
+        raise RuntimeError(copy.SETUP_ENGINE_INSTALL_ERROR.format(exc=exc)) from exc
     found = discover_doubao_cli()
     if not found:
-        raise RuntimeError("安装已完成，但未找到豆包 CLI。可重开 DocFinder 后再试，或在设置中指定 CLI。")
+        raise RuntimeError(copy.SETUP_ENGINE_NOT_FOUND)
     return found
 
 
@@ -259,7 +430,7 @@ def _configure_context_menu(app_dir, install):
     script = "install_context_menu.ps1" if install else "uninstall_context_menu.ps1"
     path = os.path.join(app_dir, "scripts", script)
     if not os.path.isfile(path):
-        raise FileNotFoundError("程序目录缺少右键菜单脚本，请核对安装包中的 scripts 文件夹。")
+        raise FileNotFoundError(copy.SETUP_CONTEXT_MENU_MISSING)
     _run_setup_command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path, timeout=30)
 
 
@@ -269,471 +440,404 @@ def _configure_local_environment(app_dir, progress):
 
     def startup():
         if not is_autostart_enabled(app_dir) and not set_autostart(True, app_dir):
-            raise OSError("Windows 拒绝修改开机启动设置。")
+            raise OSError(copy.STARTUP_SETTINGS_REJECTED)
 
     errors = []
     autostart = False
-    for label, action in (("开机自启", startup), ("资源管理器右键菜单", lambda: _configure_context_menu(app_dir, True)),
-                          ("桌面快捷方式", lambda: create_desktop_shortcut(app_dir))):
-        progress(f"正在配置{label}…")
+    for label, action in ((copy.STARTUP_FEATURE, startup), (copy.CONTEXT_MENU_FEATURE, lambda: _configure_context_menu(app_dir, True)),
+                          (copy.DESKTOP_SHORTCUT_FEATURE, lambda: create_desktop_shortcut(app_dir))):
+        progress(copy.SETUP_FEATURE_PROGRESS.format(label=label))
         try:
             action()
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             errors.append(f"{label}：{exc}")
         else:
-            if label == "开机自启":
+            if label == copy.STARTUP_FEATURE:
                 autostart = True
     return autostart, errors
 
 
 class OnboardingWizard(tk.Toplevel):
-    TITLES = ("环境配置与授权", "选择工作区与首次建库")
-
-    def __init__(self, master, app_dir, db, config_path, *, open_library,
-                 on_done=None, on_config_changed=None):
-        super().__init__(master)
+    def __init__(self, master, app_dir, db, config_path, *, open_library=None,
+                 on_done=None, on_config_changed=None, quota=None, on_quota=None,
+                 on_ai_organize=None):
+        super().__init__(master, bg=C["bg.page"])
         self.transient(master)
         apply_window_icon(self, app_dir)
-        self.title("DocFinder V2.7 · 新手向导")
-        self.geometry("680x515")
+        self.title(copy.ONBOARDING_WINDOW_TITLE)
+        set_window_size(self, SIZES["onboarding.width"], SIZES["onboarding.height"], center_on=master)
         self.resizable(False, False)
         self.app_dir = app_dir
         self.db = db
         self.config_path = config_path
-        self.open_library = open_library
         self.on_done = on_done
         self.on_config_changed = on_config_changed
-        self.library = None
+        self.quota = quota
+        self.on_quota = on_quota
+        self.on_ai_organize = on_ai_organize
         self.step = 0
-        self.busy = False
-        self.local_done = False
-        self.cli = None
-        self.logged_in = False
-        self.events = queue.SimpleQueue()
-        self.estimate_stop = threading.Event()
-        self.estimate_job = None
-        self.estimate_id = 0
-        cfg = load_config(config_path)
-        self.consent = tk.BooleanVar(value=cfg["ai_consent_granted"])
-        self.mode = tk.StringVar(value="A")
-        self.heading = tk.StringVar()
-        self.status = tk.StringVar()
-        self.gate = tk.StringVar()
-        self.auth = tk.StringVar()
-        self.estimate_status = tk.StringVar()
-        self._build(cfg.get("watch_dirs", []))
+        self.panel = None
+        self.ai_card = None
+        self._ai_connected = False
+        self._import_summary = None
+        self._import_job = None
+        self._finished = False
+        self._destroying = False
+        self._use_ai = tk.BooleanVar(self, False)
+        self._privacy_ack = tk.BooleanVar(self, False)
+
+        header = tk.Frame(self, bg=C["bg.page"])
+        header.pack(fill="x", padx=S(18), pady=(S(8), 0))
+        self.stepper = DfStepper(header, copy.WIZARD_STEPS, current=0)
+        self.stepper.pack(fill="x")
+        footer = tk.Frame(self, bg=C["bg.page"])
+        footer.pack(side="bottom", fill="x", padx=S(18), pady=S(12))
+        self.back = DfButton(footer, copy.WIZARD_BACK_ARROW, self._back)
+        self.next = DfButton(footer, copy.WIZARD_NEXT_ARROW, self._next, variant="primary")
+        self.skip_ai = DfButton(footer, copy.WIZARD_SKIP_AI, self._skip_ai, variant="link")
+        body = tk.Frame(self, bg=C["bg.page"])
+        body.pack(fill="both", expand=True, padx=S(18))
+        self.pages = [tk.Frame(body, bg=C["bg.page"]) for _ in copy.WIZARD_STEPS]
+        self._build_welcome(self.pages[0])
+        self._show_step(0)
         self.protocol("WM_DELETE_WINDOW", self._close)
-        self.poll_job = self.after(80, self._poll)
         front_dialog(self)
 
-    def _build(self, roots):
-        body = ttk.Frame(self, padding=18)
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, textvariable=self.heading, font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w")
-        footer = ttk.Frame(body)
-        footer.pack(side="bottom", fill="x")
-        self.back = ttk.Button(footer, text="上一步", command=lambda: self._show_step(0))
-        self.back.pack(side="left")
-        self.next = ttk.Button(footer, command=self._next)
-        self.next.pack(side="right")
-        ttk.Label(body, textvariable=self.status, wraplength=625, justify="left").pack(side="bottom", fill="x", pady=5)
-        self.gate_label = ttk.Label(body, textvariable=self.gate, wraplength=625, foreground="#8A4B10")
-        self.gate_label.pack(side="bottom", fill="x", pady=(0, 2))
-        content = ttk.Frame(body)
-        content.pack(fill="both", expand=True, pady=(12, 0))
-        self.pages = [ttk.Frame(content) for _ in self.TITLES]
-        page = self.pages[0]
-        ttk.Label(page, text="资料库和标签保存在本地。\n使用 AI 时，文件名、正文节选或搜索语句会发送给豆包。\n"
-                  "敏感文件请勿使用 AI。", justify="left").pack(anchor="w", pady=(0, 8))
-        self.choices = []
-        for value, text in ((True, "同意允许豆包 CLI 读取文件（推荐，开启 AI 智能标签与摘要）"),
-                            (False, "暂不允许（仅使用本地离线检索与手动打标签）")):
-            button = ttk.Radiobutton(page, text=text, value=value, variable=self.consent, command=self._controls)
-            button.pack(anchor="w", pady=3)
-            self.choices.append(button)
-        self.ai_actions = ttk.Frame(page)
-        self.setup_button = ttk.Button(self.ai_actions, text="1. 一键配置环境", command=self._configure_ai)
-        self.login_button = ttk.Button(self.ai_actions, text="2. 扫码登录豆包", command=self._login)
-        for button in (self.setup_button, self.login_button):
-            button.pack(anchor="w", ipadx=8, ipady=6, pady=4)
-        self.auth_label = ttk.Label(self.ai_actions, textvariable=self.auth)
-        self.auth_label.pack(anchor="w", pady=4)
-        self.offline_button = ttk.Button(page, text="一键开启本地快捷方式与右键菜单",
-                                         command=self._configure_offline)
-        page = self.pages[1]
-        ttk.Label(page, text="自动扫描仅包含 Word、PPT、PDF 和 Excel 文档。").pack(anchor="w", pady=(0, 6))
-        self.workspace = WorkspaceList(page, roots, self._estimate)
-        self.workspace.pack(fill="x")
-        ttk.Label(page, textvariable=self.estimate_status).pack(anchor="w", pady=(5, 10))
-        ttk.Label(page, text="首次入库方式").pack(anchor="w")
-        for mode, label in MODES:
-            button = ttk.Radiobutton(page, value=mode, text=label, variable=self.mode)
-            button.pack(anchor="w", pady=3)
-            if mode == "B":
-                self.ai_mode = button
-        self._show_step(0)
+    @staticmethod
+    def _label(parent, text, role="body", *, wrap=680):
+        return tk.Label(parent, text=text, bg=parent.cget("bg"), fg=C["text.primary"],
+                        font=font_tuple(role), anchor="w", justify="left", wraplength=S(wrap))
+
+    def _build_welcome(self, page):
+        scroll = DfScrollFrame(page)
+        scroll.pack(fill="both", expand=True)
+        content = scroll.content
+        self._label(content, copy.WIZARD_WELCOME_TITLE, "display").pack(fill="x")
+        self._label(content, copy.WIZARD_WELCOME_SUBTITLE).pack(fill="x", pady=(S(3), S(8)))
+
+        cards = tk.Frame(content, bg=content.cget("bg"))
+        cards.pack(fill="x")
+        self._choice_cards = []
+        for column, (use_ai, title, desc) in enumerate((
+            (False, copy.WIZARD_CARD_LOCAL_TITLE, copy.WIZARD_CARD_LOCAL_DESC),
+            (True, copy.WIZARD_CARD_AI_TITLE, copy.WIZARD_CARD_AI_DESC),
+        )):
+            cards.columnconfigure(column, weight=1, uniform="choice")
+            card = DfCard(cards)
+            card.grid(row=0, column=column, sticky="nsew", padx=(0, S(8)) if not use_ai else 0)
+            self._choice_cards.append(card)
+            radio = tk.Radiobutton(
+                card, text=title, variable=self._use_ai, value=use_ai, command=self._update_welcome,
+                bg=C["bg.surface"], activebackground=C["bg.hover"], fg=C["text.primary"],
+                selectcolor=C["bg.surface"], font=font_tuple("bodyStrong"),
+            )
+            radio.pack(anchor="w", padx=S(8), pady=(S(4), 0))
+            description = self._label(card, desc, wrap=300)
+            description.pack(fill="x", padx=S(12), pady=(0, S(4)))
+            for target in (card, description):
+                target.bind("<Button-1>", lambda _event, button=radio: button.invoke())
+            if use_ai:
+                DfButton(card, copy.WIZARD_AI_WHAT_SENT, self._show_privacy,
+                         variant="link", size="sm").pack(anchor="w", padx=S(8))
+
+        self._privacy = DfCard(content)
+        for mode, sent, when in copy.PRIVACY_TABLE:
+            row = tk.Frame(self._privacy, bg=C["bg.surface"])
+            row.pack(fill="x", padx=S(8), pady=S(2))
+            mode_label = self._label(row, mode, "bodyStrong")
+            mode_label.configure(width=10)
+            mode_label.pack(side="left")
+            self._label(row, f"{sent}（{when}）", "caption", wrap=560).pack(side="left", fill="x", expand=True)
+        ack = _tick_checkbutton(self._privacy, copy.WIZARD_PRIVACY_ACK, self._privacy_ack)
+        ack.configure(command=self._update_nav)
+        ack.pack(anchor="w", padx=S(8), pady=S(4))
+
+        self._why_button = DfButton(content, copy.WIZARD_WHY_ENGINE_TOGGLE,
+                                    self._toggle_explanation, variant="link", size="sm")
+        self._why_button.pack(anchor="w", pady=(S(4), 0))
+        self._explanation = tk.Frame(content, bg=content.cget("bg"))
+        for line in (copy.ENGINE_EXPLAIN_LEAD, *copy.ENGINE_EXPLAIN_BULLETS):
+            self._label(self._explanation, line, "caption").pack(fill="x", pady=S(2))
+        self._update_welcome()
+
+    def _update_welcome(self):
+        selected = int(self._use_ai.get())
+        for index, card in enumerate(self._choice_cards):
+            card.configure(highlightbackground=C["border.focus" if index == selected else "border.default"])
+        if selected:
+            self._privacy.pack(fill="x", pady=(S(8), 0), before=self._why_button)
+        else:
+            self._privacy.pack_forget()
+            self._privacy_ack.set(False)
+        self._update_nav()
+
+    def _show_privacy(self):
+        from ui.main_window.ai_confirm import AIPrivacyDialog
+
+        AIPrivacyDialog(self, app_dir=self.app_dir)
+
+    def _toggle_explanation(self):
+        if self._explanation.winfo_manager():
+            self._explanation.pack_forget()
+            self._why_button.configure(text=copy.WIZARD_WHY_ENGINE_TOGGLE)
+        else:
+            self._explanation.pack(fill="x")
+            self._why_button.configure(text=copy.WIZARD_WHY_ENGINE_OPEN)
 
     def _show_step(self, step):
         self.pages[self.step].pack_forget()
         self.step = step
-        self.heading.set(f"{step + 1} / 2 · {self.TITLES[step]}")
+        self.stepper.set_step(step)
         self.pages[step].pack(fill="both", expand=True)
         if step == 1:
-            self._estimate()
-        self._controls()
+            if self.ai_card is None:
+                from ui.ai_connect_card import DfAIConnectCard
 
-    def _controls(self):
-        idle = not self.busy
-        enabled = self.consent.get()
-        if enabled:
-            self.offline_button.pack_forget()
-            self.ai_actions.pack(anchor="w", pady=(8, 0))
+                self.ai_card = DfAIConnectCard(
+                    self.pages[1], self.config_path, app_dir=self.app_dir, show_skip=False,
+                    auto_check=False, on_state_changed=self._update_nav,
+                )
+                self.ai_card.pack(fill="x", pady=S(8))
+            self.ai_card.start_check()
+        elif step == 2:
+            self._show_library()
+        self._update_nav()
+
+    def _show_library(self):
+        if self.panel is not None:
+            refresh = getattr(self.panel, "refresh_ai_consent", None)
+            if refresh:
+                refresh()
+            return
+        page = self.pages[2]
+        for child in page.winfo_children():
+            child.destroy()
+        self._label(page, copy.WIZARD_STEP3_TITLE, "title").pack(fill="x", pady=(0, S(6)))
+        if self.db is None:
+            DfBanner(page, copy.LIBRARY_DATABASE_ERROR, kind="warning").pack(fill="x")
+            return
+        try:
+            from ui.library_panel import DfLibraryPanel
+        except ImportError:
+            DfBanner(page, copy.LIBRARY_ACTION_ERROR_HINT, kind="warning").pack(fill="x")
+            return
+        self.panel = DfLibraryPanel(
+            page, self.db, self.config_path, layout_mode="compact",
+            roots=load_config(self.config_path).get("watch_dirs", []), initial_mode="all",
+            from_onboarding=True, quota=self.quota, on_import=self.on_done,
+            on_complete=self._on_panel_import_done, on_quota=self.on_quota,
+            on_state_changed=self._update_nav,
+        )
+        self.panel.pack(fill="both", expand=True)
+
+    def _update_nav(self, *_args):
+        if self._destroying:
+            return
+        self.back.pack_forget()
+        self.next.pack_forget()
+        self.skip_ai.pack_forget()
+        if self.step in (1, 2):
+            self.back.pack(side="left")
+            self.back.set_enabled(self.step == 1 or not self._panel_busy())
+        if self.step == 3:
+            return
+        self.next.configure(text=copy.WIZARD_START_IMPORT_ARROW if self.step == 2 else copy.WIZARD_NEXT_ARROW)
+        self.next.pack(side="right")
+        if self.step == 0:
+            ready = not self._use_ai.get() or self._privacy_ack.get()
+        elif self.step == 1:
+            self.skip_ai.pack(side="right", padx=S(8))
+            ready = self.ai_card is not None and self.ai_card.vm.ai_enabled
         else:
-            self.ai_actions.pack_forget()
-            self.offline_button.pack(anchor="w", pady=12, ipady=6)
-            if self.mode.get() == "B":
-                self.mode.set("A")
-        self.ai_mode.configure(state="normal" if enabled else "disabled")
-        for button in (*self.choices, self.setup_button, self.offline_button):
-            button.configure(state="normal" if idle else "disabled")
-        self.login_button.configure(state="normal" if idle and self.cli else "disabled")
-        self.back.configure(state="normal" if idle and self.step == 1 else "disabled")
-        self.auth.set("✅ 已登录" if self.logged_in else "尚未登录" if self.cli else "尚未找到豆包 CLI")
-        self.auth_label.configure(foreground="#17683E" if self.logged_in else "#765121")
-        ready = (not enabled or bool(self.cli and self.logged_in)) if self.step == 0 else bool(self.workspace.paths())
-        self.next.configure(text="下一步" if self.step == 0 else "开始建库",
-                            state="normal" if idle and ready else "disabled")
-        self.gate.set("请先完成一键配置并扫码登录豆包。" if self.step == 0 and enabled and not ready else "")
+            ready = self.panel is not None and not self._panel_busy() and self.panel.has_folders()
+            vm = getattr(self.panel, "vm", None)
+            if ready and vm and vm.scanned and vm.mode != "all":
+                ready = bool(vm.checked_paths)
+        self.next.set_enabled(ready)
+
+    def _back(self):
+        if self.step == 1:
+            self.ai_card.cancel_active()
+            self._show_step(0)
+        elif self.step == 2 and not self._panel_busy():
+            self._show_step(1 if self._use_ai.get() else 0)
 
     def _next(self):
-        if self.busy:
-            return
         if self.step == 0:
-            if self.consent.get():
-                if self.cli and self.logged_in:
-                    self._advance()
-            elif self.local_done:
-                self._advance()
+            if self._use_ai.get():
+                if self._privacy_ack.get():
+                    self._show_step(1)
             else:
-                self._configure_offline(advance=True)
-            return
-        roots = self.workspace.paths()
-        if not roots:
-            return
-        if self.db is None:
-            owned_message(self, messagebox.showerror, "数据库不可用", "请先恢复数据库连接。")
-            return
-        if self.library is not None and self.library.winfo_exists():
-            front_dialog(self.library)
-            return
-        cfg = load_config(self.config_path)
-        cfg["watch_dirs"] = roots
-        if not self._save(cfg):
-            return
-        mode = self.mode.get()
-        if mode == "B" and not cfg["ai_consent_granted"]:
-            self.mode.set("A")
-            self.status.set("AI 已关闭，请选择 A 或 C 入库。")
-            return
-        self.library = self.open_library(master=self, roots=roots, mode=mode,
-                                         autostart=True, from_onboarding=True, on_complete=self._complete)
+                self._enter_library(False)
+        elif self.step == 1 and self.ai_card.vm.ai_enabled:
+            self._enter_library(True)
+        elif self.step == 2 and self.panel and not self._panel_busy() and self.panel.has_folders():
+            self._start_collection()
 
-    def _advance(self):
-        cfg = load_config(self.config_path)
-        cfg["ai_consent_granted"] = self.consent.get()
-        if self._save(cfg):
+    def _skip_ai(self):
+        self.ai_card.cancel_active()
+        self._enter_library(False)
+
+    def _enter_library(self, consent):
+        if self._save(ai_consent_granted=consent):
+            self._ai_connected = consent
             if self.on_config_changed:
                 self.on_config_changed()
-            self._show_step(1)
+            self._show_step(2)
 
-    def _configure_ai(self):
-        if not self.busy and self.consent.get():
-            self.cli = None
-            self.logged_in = False
-            self._configure(include_ai=True)
+    @property
+    def login_stop(self):
+        return getattr(self.ai_card, "login_stop", None)
 
-    def _configure_offline(self, advance=False):
-        if not self.busy and not self.consent.get():
-            self._configure(include_ai=False, advance=advance)
+    def _panel_busy(self):
+        if self.panel is None:
+            return False
+        is_busy = getattr(self.panel, "is_busy", None)
+        if callable(is_busy):
+            return bool(is_busy())
+        return bool(getattr(self.panel, "busy", False))
 
-    def _configure(self, *, include_ai, advance=False):
-        configured = load_config(self.config_path).get("doubao_exe")
-        local_done = self.local_done
-
-        def setup():
-            progress = lambda note: self.events.put(("progress", note))
-            if local_done:
-                startup, errors = True, []
-            else:
-                startup, errors = _configure_local_environment(self.app_dir, progress)
-            path = None
-            logged = False
-            if include_ai:
-                try:
-                    path = _find_or_install_cli(configured, progress)
-                    progress("已找到豆包 CLI，正在检查登录状态…")
-                    logged, note = _auth_status(path)
-                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                    note = str(exc)
-            else:
-                note = "本地环境配置完成。" if not errors else "部分本地功能未启用，可稍后在设置中重试。"
-            return startup, errors, path, logged, note
-
-        def done(result):
-            startup, errors, path, logged, note = result
-            cfg = load_config(self.config_path)
-            cfg.update(close_to_tray=True, autostart_enabled=startup)
-            if path:
-                cfg["doubao_exe"] = path
-            if not self._save(cfg):
-                self.status.set("配置未保存，请检查程序目录权限后重试。")
-                return
-            self.local_done = not errors
-            if include_ai:
-                self.cli, self.logged_in = path, logged
-            self.status.set("\n".join((note, *errors))[:570])
-            if advance:
-                self._advance()
-
-        self._job(setup, done, "正在配置 DocFinder…")
-
-    def _login(self):
-        if self.busy or not self.cli or not self.consent.get():
+    def _start_collection(self):
+        vm = getattr(self.panel, "vm", None)
+        if vm and not vm.scanned and vm.mode != "all":
+            self.panel.start_scan()
+            self._update_nav()
             return
-        exe = self.cli
-        self.logged_in = False
-
-        def login():
-            with tempfile.TemporaryDirectory(prefix="docfinder-login-") as directory:
-                code, detail = _run_png_login(exe, directory, lambda path: self.events.put(("qr", path)))
-            if code:
-                raise RuntimeError(f"扫码登录未完成，请重试。\n{detail}")
-            return _auth_status(exe)
-
-        def done(result):
-            self.logged_in, note = result
-            self.status.set(note)
-
-        self._job(login, done, "正在生成二维码…")
-
-    def _complete(self, library):
-        cfg = load_config(self.config_path)
-        cfg["onboarding_done"] = True
-        if not self._save(cfg):
+        if vm and vm.scanned and vm.mode != "all" and not vm.checked_paths:
             return
-        library.destroy()
-        if self.on_done:
-            self.on_done()
-        self.destroy()
-
-    def _save(self, cfg):
+        self._show_import_progress()
         try:
+            if vm and vm.mode == "all" and not vm.scanned:
+                self.panel.start_scan()
+            else:
+                self.panel.start_import()
+        finally:
+            if self._import_summary is None and not self._panel_busy():
+                self._cancel_import_poll()
+                self._show_step(2)
+
+    def _show_import_progress(self):
+        self._import_summary = None
+        page = self.pages[3]
+        for child in page.winfo_children():
+            child.destroy()
+        self._progress_title = self._label(page, copy.LIBRARY_IMPORTING, "title")
+        self._progress_title.pack(fill="x", pady=S(8))
+        self._import_progress = DfProgress(page)
+        self._import_progress.pack(fill="x", pady=S(8))
+        self._stop_button = DfButton(page, copy.TASK_STOP_BTN, self._stop_import)
+        self._stop_button.pack(anchor="w")
+        self._show_step(3)
+        self._import_job = self.after(80, self._update_import_progress)
+
+    def _update_import_progress(self):
+        self._import_job = None
+        done, total = getattr(self.panel, "import_progress", (0, 0))
+        self._progress_title.configure(text=copy.WIZARD_IMPORTING_TITLE_FMT.format(total=total))
+        self._import_progress.set_value(done, max(total, 1))
+        if self._import_summary is None and self.step == 3:
+            if self._panel_busy():
+                self._import_job = self.after(80, self._update_import_progress)
+            else:
+                self._show_step(2)
+
+    def _cancel_import_poll(self):
+        if self._import_job is not None:
+            self.after_cancel(self._import_job)
+            self._import_job = None
+
+    def _stop_import(self):
+        self._stop_button.set_enabled(False)
+        self._stop_button.configure(text=copy.TASK_STOPPING)
+        self._cancel_panel_work()
+
+    def _cancel_panel_work(self):
+        for name in ("stop_active_task", "cancel_active"):
+            cancel = getattr(self.panel, name, None)
+            if callable(cancel):
+                cancel()
+                return
+
+    def _on_panel_import_done(self, summary):
+        if self._destroying:
+            return
+        self._import_summary = summary
+        self._cancel_import_poll()
+        self._show_step(3)
+        page = self.pages[3]
+        for child in page.winfo_children():
+            child.destroy()
+
+        paths = self._imported_paths()
+        count = self._summary_value("added", len(paths))
+        stopped = self._summary_value("stopped", False)
+        DfBanner(page, copy.WIZARD_IMPORT_DONE_TITLE_FMT.format(count=count),
+                 kind="success").pack(fill="x", pady=S(8))
+        if stopped:
+            DfBanner(page, copy.WIZARD_IMPORT_STOPPED_TITLE, kind="warning").pack(fill="x")
+        self._label(page, copy.WIZARD_IMPORT_DETAIL_FMT.format(
+            empty=self._summary_value("empty"),
+            unreadable=self._summary_value("read_failed", self._summary_value("unreadable")),
+        )).pack(fill="x", pady=S(8))
+        DfButton(page, copy.WIZARD_OPEN_MAIN, self._finish, variant="primary").pack(anchor="w")
+
+    def _summary_value(self, key, default=0):
+        if isinstance(self._import_summary, dict):
+            return self._import_summary.get(key, default)
+        return getattr(self._import_summary, key, default)
+
+    def _imported_paths(self):
+        getter = getattr(self.panel, "imported_paths", None)
+        if callable(getter):
+            paths = getter()
+            if paths:
+                return paths
+        paths = self._summary_value("imported_paths", self._summary_value("succeeded", ()))
+        return paths if isinstance(paths, (list, tuple)) else ()
+
+    def _finish(self):
+        if not self._save(onboarding_done=True):
+            return
+        self._finished = True
+        try:
+            if self.on_done:
+                self.on_done()
+            if self._ai_connected and self.on_ai_organize and self.panel.want_auto_fast_ai():
+                paths = self._imported_paths()
+                if paths:
+                    self.on_ai_organize(paths)
+        finally:
+            self.destroy()
+
+    def _save(self, **updates):
+        try:
+            cfg = load_config(self.config_path)
+            cfg.update(updates)
             save_config(self.config_path, cfg)
         except OSError as exc:
-            owned_message(self, messagebox.showerror, "无法保存配置", str(exc))
+            owned_message(self, messagebox.showerror, copy.SAVE_CONFIG_ERROR, str(exc))
             return False
         return True
 
     def _close(self):
-        if self.busy:
-            return
-        if self.library is not None and self.library.winfo_exists():
-            front_dialog(self.library)
-        else:
-            self.destroy()
+        if self._finished or owned_message(
+            self, messagebox.askyesno, copy.WIZARD_CLOSE_CONFIRM_TITLE, copy.WIZARD_CLOSE_CONFIRM_MSG,
+        ):
+            try:
+                if not self._finished and self.on_done:
+                    self.on_done()
+            finally:
+                self.destroy()
 
     def destroy(self):
-        self.estimate_stop.set()
-        if self.estimate_job is not None:
-            self.after_cancel(self.estimate_job)
-        self.after_cancel(self.poll_job)
+        self._destroying = True
+        self._cancel_import_poll()
+        if self._panel_busy():
+            self._cancel_panel_work()
         super().destroy()
 
-    def _estimate(self):
-        self.estimate_stop.set()
-        if self.estimate_job is not None:
-            self.after_cancel(self.estimate_job)
-        self.estimate_id += 1
-        generation = self.estimate_id
-        roots = self.workspace.paths()
-        self.estimate_status.set("正在统计预估文档数…" if roots else "请添加至少一个工作区目录。")
-        self._controls()
-        if not roots:
-            self.estimate_job = None
-            return
-        stop = self.estimate_stop = threading.Event()
 
-        def start():
-            self.estimate_job = None
-
-            def worker():
-                keys = {_path_key(path) for path in iter_work_documents(roots, stop.is_set)}
-                if not stop.is_set():
-                    self.events.put(("estimate", (generation, len(keys))))
-
-            threading.Thread(target=worker, daemon=True).start()
-
-        self.estimate_job = self.after(160, start)
-
-    def _job(self, action, done, message):
-        self.busy = True
-        self._controls()
-        self.status.set(message)
-
-        def worker():
-            try:
-                value = action()
-            except Exception as exc:
-                self.events.put(("finished", (done, None, str(exc))))
-            else:
-                self.events.put(("finished", (done, value, None)))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _poll(self):
-        while True:
-            try:
-                kind, value = self.events.get_nowait()
-            except queue.Empty:
-                break
-            if kind == "estimate":
-                generation, count = value
-                if generation == self.estimate_id:
-                    self.estimate_status.set(f"预计可扫描 {count:,} 个文档。")
-            elif kind == "progress":
-                self.status.set(value)
-            elif kind == "qr":
-                try:
-                    os.startfile(value)
-                    self.status.set("二维码已打开，请使用豆包 App 扫码。")
-                except OSError as exc:
-                    self.status.set(f"无法打开二维码：{exc}")
-            elif kind == "finished":
-                done, result, error = value
-                self.busy = False
-                if error:
-                    self.status.set(f"操作失败：{error}")
-                else:
-                    done(result)
-                self._controls()
-        self.poll_job = self.after(80, self._poll)
-
-
-
-class SettingsDialog(tk.Toplevel):
-    def __init__(self, master, config_path, on_saved=None, *, app_dir=None, on_reread_all=None):
-        super().__init__(master)
-        self.transient(master)
-        self.title("DocFinder V2.7 · 设置")
-        self.geometry("620x610")
-        self.resizable(False, False)
-        self.app_dir = app_dir or get_app_dir()
-        apply_window_icon(self, self.app_dir)
-        self.config_path = config_path
-        self.on_saved = on_saved
-        self._registry_job = None
-        cfg = load_config(config_path)
-        self.consent = tk.BooleanVar(value=cfg["ai_consent_granted"])
-        self.cli = tk.StringVar(value=cfg.get("doubao_exe", ""))
-        self.autostart = tk.BooleanVar(value=cfg["autostart_enabled"])
-        self.tray = tk.BooleanVar(value=cfg.get("close_to_tray", True))
-        body = ttk.Frame(self, padding=16)
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, text="豆包工作 CLI 路径").pack(anchor="w")
-        ttk.Entry(body, textvariable=self.cli).pack(fill="x", pady=(4, 10))
-        _tick_checkbutton(body, "点 X 最小化到托盘", self.tray).pack(anchor="w")
-        _tick_checkbutton(body, "允许豆包 CLI 读取文件（开启 AI 功能）",
-                          self.consent).pack(anchor="w", pady=(5, 0))
-        ttk.Label(body, text="关闭后，后续 AI 请求将停止。已发送的请求无法撤回。",
-                  wraplength=490).pack(anchor="w", pady=(2, 0))
-        _tick_checkbutton(body, "开机自动启动 DocFinder", self.autostart).pack(anchor="w", pady=(5, 0))
-        _tray_settings_controls(body, self)
-        self.shortcut_button = _shortcut_button(body, self)
-        self.shortcut_button.pack(anchor="w", pady=(8, 0))
-        registry = ttk.Frame(body)
-        registry.pack(fill="x", pady=(8, 0))
-        self.registry_buttons = []
-        for install, label in ((True, "一键注册右键菜单"), (False, "卸载右键菜单")):
-            button = ttk.Button(registry, text=label, command=lambda mode=install: self._registry(mode))
-            button.pack(side="left", padx=(0, 6))
-            self.registry_buttons.append(button)
-        about = ttk.LabelFrame(body, text="关于", padding=8)
-        about.pack(fill="x", pady=(10, 0))
-        ttk.Label(about, text="V2.7").pack(anchor="w")
-        ttk.Label(about, text="CXB（Gemini/CodeX共同完成，许愿式编程，使用反馈和软件更新请到GITHUB）",
-                  wraplength=520).pack(anchor="w")
-        link = tk.Button(about, text="https://github.com/eliopi614/DocFinder", fg="#1559B3", relief="flat",
-                         cursor="hand2", font=("Microsoft YaHei UI", 9, "underline"),
-                         command=self._open_github)
-        link.pack(anchor="w")
-        if on_reread_all is not None:
-            ttk.Button(body, text="按 V2.7 新规则全量重跑精读", command=on_reread_all).pack(
-                anchor="w", pady=(8, 0))
-        self.save_button = ttk.Button(body, text="保存设置", command=self._save)
-        self.save_button.pack(side="bottom", anchor="e", pady=10)
-        front_dialog(self)
-
-    def _registry(self, install):
-        result = queue.SimpleQueue()
-        for button in self.registry_buttons:
-            button.configure(state="disabled")
-
-        def worker():
-            try:
-                _configure_context_menu(self.app_dir, install)
-            except Exception as exc:
-                result.put(str(exc))
-            else:
-                result.put("")
-
-        def poll():
-            self._registry_job = None
-            try:
-                error = result.get_nowait()
-            except queue.Empty:
-                self._registry_job = self.after(75, poll)
-                return
-            for button in self.registry_buttons:
-                button.configure(state="normal")
-            notice = "右键菜单已注册。" if install else "右键菜单已卸载。"
-            owned_message(self, messagebox.showerror if error else messagebox.showinfo,
-                          "右键菜单", error or notice)
-
-        threading.Thread(target=worker, daemon=True).start()
-        self._registry_job = self.after(75, poll)
-
-    def destroy(self):
-        if self._registry_job is not None:
-            self.after_cancel(self._registry_job)
-        super().destroy()
-
-    def _open_github(self):
-        if not webbrowser.open("https://github.com/eliopi614/DocFinder"):
-            owned_message(self, messagebox.showwarning, "无法打开浏览器", "请手动打开 https://github.com/eliopi614/DocFinder。")
-
-    def _save(self):
-        cfg = load_config(self.config_path)
-        requested = self.autostart.get()
-        autostart_error = ""
-        try:
-            from core.autostart import is_autostart_enabled, set_autostart
-
-            registered = is_autostart_enabled(self.app_dir) if requested else is_autostart_enabled()
-            if requested != registered and not set_autostart(requested, self.app_dir):
-                raise OSError("Windows 未能更新当前用户的开机启动设置。")
-        except Exception as exc:
-            autostart_error = str(exc)
-        cfg.update(doubao_exe=self.cli.get().strip(), close_to_tray=self.tray.get(),
-                   ai_consent_granted=self.consent.get(), config_version=2)
-        if not autostart_error:
-            cfg["autostart_enabled"] = requested
-        try:
-            save_config(self.config_path, cfg)
-        except OSError as exc:
-            owned_message(self, messagebox.showerror, "无法保存设置", str(exc))
-            return
-        if autostart_error:
-            owned_message(self, messagebox.showwarning, "开机启动设置未更新", autostart_error)
-        if self.on_saved:
-            self.on_saved()
-        self.destroy()
+try:
+    from ui.settings_dialog import SettingsDialog  # noqa: F401
+except Exception:
+    SettingsDialog = None

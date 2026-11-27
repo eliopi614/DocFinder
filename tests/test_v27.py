@@ -32,15 +32,16 @@ class WizardV27Tests(unittest.TestCase):
 
     def wait(self):
         deadline = time.monotonic() + 4
-        while self.wizard.busy and time.monotonic() < deadline:
+        while (self.wizard.ai_card is not None and self.wizard.ai_card.busy) and time.monotonic() < deadline:
             self.root.update()
             time.sleep(.01)
-        self.assertFalse(self.wizard.busy)
+        if self.wizard.ai_card is not None:
+            self.assertFalse(self.wizard.ai_card.busy)
 
     def test_two_fixed_steps_and_no_path_entry_on_environment_page(self):
-        self.assertEqual(len(self.wizard.pages), 2)
+        self.assertEqual(len(self.wizard.pages), 4)
         self.assertEqual(tuple(map(int, self.wizard.resizable())), (0, 0))
-        self.assertTrue(self.wizard.heading.get().startswith("1 / 2"))
+        self.assertEqual(self.wizard.stepper.current, 0)
 
         def classes(widget):
             return [widget.winfo_class()] + [value for child in widget.winfo_children() for value in classes(child)]
@@ -49,55 +50,41 @@ class WizardV27Tests(unittest.TestCase):
 
     def test_ai_requires_detected_cli_and_auth_then_can_open_library(self):
         wizard = self.wizard
-        wizard.consent.set(True)
-        wizard._controls()
+        wizard._use_ai.set(True)
+        wizard._update_welcome()
         self.assertEqual(str(wizard.next["state"]), "disabled")
-        self.assertEqual(str(wizard.login_button["state"]), "disabled")
-        with patch.object(onboarding, "_configure_local_environment", return_value=(True, [])), \
-             patch.object(onboarding, "_find_or_install_cli", return_value="doubao.exe"), \
-             patch.object(onboarding, "_auth_status", return_value=(False, "not signed in")):
-            wizard._configure_ai()
+        wizard._privacy_ack.set(True)
+        wizard._update_nav()
+        self.assertEqual(str(wizard.next["state"]), "normal")
+        with patch.object(onboarding, "discover_doubao_cli", return_value="doubao.exe"), \
+             patch.object(onboarding, "_auth_status", return_value=(False, "not signed in")), \
+             patch("os.path.isfile", return_value=True):
+            wizard._next()
             self.wait()
+        self.assertEqual(wizard.step, 1)
         self.assertEqual(str(wizard.next["state"]), "disabled")
-        self.assertEqual(str(wizard.login_button["state"]), "normal")
-        wizard._next()
-        self.assertEqual(wizard.step, 0)
         with patch.object(onboarding, "_run_png_login", return_value=(0, "")), \
              patch.object(onboarding, "_auth_status", return_value=(True, "signed in")):
-            wizard._login()
+            wizard.ai_card.start_login()
             self.wait()
         self.assertEqual(str(wizard.next["state"]), "normal")
         wizard._next()
-        self.assertEqual(wizard.step, 1)
+        self.assertEqual(wizard.step, 2)
         self.assertTrue(load_config(self.config)["ai_consent_granted"])
-        self.assertEqual(str(wizard.ai_mode["state"]), "normal")
-        wizard.mode.set("B")
-        wizard._next()
-        self.assertTrue(self.open_library.call_args.kwargs["autostart"])
-        self.assertTrue(self.open_library.call_args.kwargs["from_onboarding"])
-        self.assertEqual(self.open_library.call_args.kwargs["mode"], "B")
-        self.open_library.call_args.kwargs["on_complete"](self.library)
-        self.assertTrue(load_config(self.config)["onboarding_done"])
 
     def test_offline_next_configures_local_only_and_requires_workspace(self):
         wizard = self.wizard
         self.assertEqual(str(wizard.next["state"]), "normal")
-        with patch.object(onboarding, "_configure_local_environment", return_value=(True, [])) as local, \
-             patch.object(onboarding, "_find_or_install_cli") as ai:
-            wizard._next()
-            self.wait()
-        local.assert_called_once()
-        ai.assert_not_called()
-        self.assertEqual(wizard.step, 1)
-        self.assertEqual(str(wizard.ai_mode["state"]), "disabled")
+        wizard._next()
+        self.assertEqual(wizard.step, 2)
         saved = load_config(self.config)
         self.assertFalse(saved["ai_consent_granted"])
-        self.assertTrue(saved["close_to_tray"])
-        self.assertTrue(saved["autostart_enabled"])
-        wizard.workspace.listbox.delete(0, "end")
-        wizard._estimate()
+        self.assertIsNotNone(wizard.panel)
+        self.assertEqual(str(wizard.panel.mode_buttons[1]["state"]), "disabled")
+        for folder in list(wizard.panel.vm.folders()):
+            wizard.panel._remove_folder(folder.path)
+        self.assertFalse(wizard.panel.has_folders())
         self.assertEqual(str(wizard.next["state"]), "disabled")
-        wizard._next()
         self.open_library.assert_not_called()
 
 

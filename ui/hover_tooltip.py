@@ -6,11 +6,13 @@
 """
 
 import tkinter as tk
+from ui.theme import COLORS as C, FONTS, S, STATUS_PILLS
 
-BORDER_COLOR = "#D9C58B"
-BACKGROUND = "#FFF7D8"
-FOREGROUND = "#3B2F12"
-FONT = ("Microsoft YaHei UI", 9)
+
+BORDER_COLOR = C["border.default"]
+BACKGROUND = STATUS_PILLS["warning"]["bg"]
+FOREGROUND = C["text.primary"]
+FONT = FONTS["caption"]
 WRAP_LENGTH = 300
 DELAY_MS = 300
 
@@ -44,6 +46,7 @@ class HoverTooltip:
             return
 
         tip = tk.Toplevel(widget)
+        tip.configure(bg=C["bg.page"])
         tip.withdraw()
         tip.overrideredirect(True)
         try:
@@ -51,7 +54,7 @@ class HoverTooltip:
         except tk.TclError:
             pass
 
-        border = tk.Frame(tip, bg=BORDER_COLOR, padx=1, pady=1)
+        border = tk.Frame(tip, bg=BORDER_COLOR, padx=S(1), pady=S(1))
         border.pack()
         label = tk.Label(
             border,
@@ -59,10 +62,10 @@ class HoverTooltip:
             bg=BACKGROUND,
             fg=FOREGROUND,
             font=FONT,
-            wraplength=WRAP_LENGTH,
+            wraplength=S(WRAP_LENGTH),
             justify="left",
-            padx=8,
-            pady=5,
+            padx=S(8),
+            pady=S(5),
         )
         label.pack()
         self._tip = tip

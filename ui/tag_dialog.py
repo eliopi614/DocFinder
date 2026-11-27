@@ -1,8 +1,8 @@
-"""右键批量打标弹窗（含 127.0.0.1:48921 单实例短时聚合）。
+"""单文件与批量打标窗（手册 4.5：暂存 → 保存模型 + 127.0.0.1:48921 单实例聚合）。
 
-Windows 资源管理器在框选多个文件后右键时，会为每个文件分别启动一次进程。
-本模块用本地 TCP 端口做 350ms 聚合：第一个进程监听并在窗口期内收集其余进程
-送来的路径，去重后只弹出一个批量打标窗口；后续进程只负责投递路径后退出。
+本模块顶层故意不导入 tkinter / ui.kit / core.db：
+- 右键多选触发的后续进程只需投递路径后立即退出，零 Tk 启动开销；
+- 首个聚合进程完成聚合后才按需加载 Tk 与 ui/kit 组件，实现 `--tag` 极速冷启动。
 """
 
 from __future__ import annotations
@@ -14,24 +14,11 @@ import socket
 import time
 from typing import Iterable, List, Optional
 
-from core.config import get_app_dir
-from ui.app_icon import apply_window_icon
+from core.config import get_data_dir
 
 AGGREGATE_HOST = "127.0.0.1"
 AGGREGATE_PORT = 48921
 AGGREGATE_WINDOW_MS = 350
-
-_BG = "#F4F6FA"
-_CARD = "#FFFFFF"
-_BORDER = "#E3E7EE"
-_TEXT = "#202430"
-_MUTED = "#7A8296"
-_ACCENT = "#2563EB"
-_ACCENT_HOVER = "#1D4ED8"
-_DANGER = "#C2410C"
-_UI_FONT = ("Microsoft YaHei UI", 10)
-_UI_FONT_SM = ("Microsoft YaHei UI", 9)
-_TITLE_FONT = ("Microsoft YaHei UI", 12, "bold")
 
 
 # --------------------------------------------------------------------------- #
@@ -74,13 +61,152 @@ def split_tags(text: str) -> List[str]:
 
 
 # --------------------------------------------------------------------------- #
+# 暂存 → 保存纯逻辑状态机（零 Tk 依赖，可独立单测）
+# --------------------------------------------------------------------------- #
+class TagStagingState:
+    """Manages staged tag additions, removals, batch fill-alls, and summary edits."""
+
+    def __init__(
+        self,
+        total_files: int,
+        manual_counts: dict[str, int] | None = None,
+        manual_spelling: dict[str, str] | None = None,
+        original_summary: str = "",
+        *,
+        summary_editable: bool = True,
+    ) -> None:
+        self.total_files = max(1, int(total_files))
+        self.multi = self.total_files > 1
+        self.manual_counts: dict[str, int] = dict(manual_counts or {})
+        self.manual_spelling: dict[str, str] = dict(manual_spelling or {})
+        self.original_summary = (original_summary or "").strip()
+        self.current_summary = self.original_summary
+        self.summary_editable = bool(summary_editable) and not self.multi
+
+        self.pending_add: dict[str, str] = {}   # casefold -> display spelling
+        self.pending_remove: set[str] = set()   # casefold keys of existing manual tags
+        self.pending_fill: set[str] = set()     # casefold keys of partial manual tags (multi only)
+        self.include_copies: bool = False
+        self.copy_count: int = 0
+
+    def stage_add(self, tags: Iterable[str]) -> list[str]:
+        """Stage one or more tags for addition (never writes to DB)."""
+        added: list[str] = []
+        for raw in tags:
+            tag = str(raw).strip()
+            if not tag:
+                continue
+            key = tag.casefold()
+            if key in self.pending_remove:
+                self.pending_remove.discard(key)
+                added.append(self.manual_spelling.get(key, tag))
+                continue
+            existing_count = self.manual_counts.get(key, 0)
+            if existing_count >= self.total_files:
+                continue
+            if existing_count > 0 and self.multi:
+                if key not in self.pending_fill:
+                    self.pending_fill.add(key)
+                    added.append(self.manual_spelling.get(key, tag))
+                continue
+            if key not in self.pending_add:
+                self.pending_add[key] = tag
+                added.append(tag)
+        return added
+
+    def unstage_add(self, tag: str) -> None:
+        self.pending_add.pop(tag.casefold(), None)
+
+    def toggle_remove(self, tag: str) -> bool:
+        """Toggle staged removal for an existing manual tag; returns True if now marked removed."""
+        key = tag.casefold()
+        if key not in self.manual_counts:
+            return False
+        if key in self.pending_remove:
+            self.pending_remove.discard(key)
+            return False
+        self.pending_fill.discard(key)
+        self.pending_remove.add(key)
+        return True
+
+    def toggle_fill_all(self, tag: str) -> bool:
+        """Batch mode: toggle filling a partially covered tag to all selected files."""
+        key = tag.casefold()
+        count = self.manual_counts.get(key, 0)
+        if not self.multi or not (0 < count < self.total_files):
+            return False
+        if key in self.pending_fill:
+            self.pending_fill.discard(key)
+            return False
+        self.pending_remove.discard(key)
+        self.pending_fill.add(key)
+        return True
+
+    def set_summary(self, text: str) -> None:
+        if self.summary_editable:
+            self.current_summary = (text or "").strip()
+
+    @property
+    def summary_changed(self) -> bool:
+        return self.summary_editable and self.current_summary != self.original_summary
+
+    def has_changes(self) -> bool:
+        return bool(
+            self.pending_add
+            or self.pending_remove
+            or self.pending_fill
+            or self.summary_changed
+        )
+
+    def commit_plan(self) -> tuple[list[str], list[str], bool, str]:
+        """Return ``(add_tags, remove_tags, summary_changed, new_summary)``."""
+        add_tags = list(self.pending_add.values()) + [
+            self.manual_spelling[k] for k in sorted(self.pending_fill) if k in self.manual_spelling
+        ]
+        remove_tags = [
+            self.manual_spelling[k] for k in sorted(self.pending_remove) if k in self.manual_spelling
+        ]
+        return add_tags, remove_tags, self.summary_changed, self.current_summary
+
+    def preview_text(self) -> str:
+        from ui import copy_text as copy
+
+        if not self.has_changes():
+            return copy.TAG_NO_PENDING_HINT_BATCH if self.multi else copy.TAG_NO_PENDING_HINT_SINGLE
+
+        if not self.multi:
+            parts: list[str] = []
+            if self.pending_add:
+                parts.append(copy.TAG_MOD_ADD_FMT.format(count=len(self.pending_add)))
+            if self.pending_remove:
+                parts.append(copy.TAG_MOD_REMOVE_FMT.format(count=len(self.pending_remove)))
+            if self.summary_changed:
+                parts.append(copy.TAG_MOD_SUMMARY)
+            return copy.TAG_SINGLE_MODIFIED_PREFIX + "，".join(parts)
+
+        clauses: list[str] = []
+        if self.pending_add:
+            tags_str = "、".join(self.pending_add.values())
+            clauses.append(copy.TAG_BATCH_WILL_ADD_FMT.format(count=self.total_files, tags=tags_str))
+        if self.pending_fill:
+            tags_str = "、".join(self.manual_spelling[k] for k in sorted(self.pending_fill) if k in self.manual_spelling)
+            clauses.append(copy.TAG_BATCH_WILL_FILL_FMT.format(tags=tags_str))
+        if self.pending_remove:
+            tags_str = "、".join(self.manual_spelling[k] for k in sorted(self.pending_remove) if k in self.manual_spelling)
+            clauses.append(copy.TAG_BATCH_WILL_REMOVE_FMT.format(tags=tags_str))
+        text = copy.TAG_BATCH_WILL_PREFIX + "；".join(clauses)
+        if self.include_copies and self.copy_count > 0:
+            text += copy.TAG_BATCH_WILL_COPIES_FMT.format(count=self.copy_count)
+        return text
+
+
+# --------------------------------------------------------------------------- #
 # 单实例聚合（TCP）
 # --------------------------------------------------------------------------- #
 def _try_listen() -> Optional[socket.socket]:
     """尝试独占监听聚合端口；失败说明已有实例在聚合。"""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        # 不使用 SO_REUSEADDR：Windows 上它允许端口被重复绑定，会破坏单实例语义
         sock.bind((AGGREGATE_HOST, AGGREGATE_PORT))
         sock.listen(64)
         sock.settimeout(0.05)
@@ -105,7 +231,7 @@ def _send_paths(paths: List[str]) -> bool:
             sock.shutdown(socket.SHUT_WR)
         except OSError:
             pass
-        sock.recv(64)  # 等待对端确认/关闭，确保数据已落地
+        sock.recv(64)
         return True
     except OSError:
         return False
@@ -123,9 +249,7 @@ def _read_payload(conn: socket.socket) -> List[str]:
     while True:
         try:
             data = conn.recv(4096)
-        except socket.timeout:
-            break
-        except OSError:
+        except (socket.timeout, OSError):
             break
         if not data:
             break
@@ -153,12 +277,7 @@ def _collect_paths(
     window_ms: int,
     max_total_ms: int = 1800,
 ) -> List[str]:
-    """在窗口期内持续接收其他进程投递的路径。
-
-    基础窗口为 window_ms（默认 350ms）。一旦确实收到了同批兄弟进程的投递，
-    就把截止时间顺延 window_ms（总时长不超过 max_total_ms），以抵御低配机器上
-    pythonw 冷启动抖动；没有兄弟进程时仍然只等 350ms，单选右键不会变慢。
-    """
+    """在窗口期内持续接收其他进程投递的路径。"""
     collected: List[str] = list(seed)
     start = time.monotonic()
     deadline = start + window_ms / 1000.0
@@ -192,14 +311,17 @@ def _collect_paths(
 
 
 # --------------------------------------------------------------------------- #
-# 弹窗
+# 数据库读写辅助（按需延迟导入 core.db）
 # --------------------------------------------------------------------------- #
-def _load_history_tags(db_path: str, limit: int = 24) -> List[str]:
+def _load_history_tags(db_path: str, limit: int = 18) -> List[str]:
     try:
         from core.db import DocFinderDB
 
         db = DocFinderDB(db_path)
-        rows = db.get_all_tags(limit=limit)
+        try:
+            rows = db.get_all_tags(limit=limit)
+        finally:
+            db.close()
     except Exception:
         return []
     tags: List[str] = []
@@ -218,12 +340,16 @@ def _apply_tags(
     from core.db import DocFinderDB
 
     db = DocFinderDB(db_path=db_path)
-    result = db.batch_update_tags(paths, add_tags, remove_tags if remove_tags else None)
+    try:
+        result = db.batch_update_tags(paths, add_tags, remove_tags if remove_tags else None)
+    finally:
+        db.close()
     if not isinstance(result, dict):
         return {"updated": int(result or 0), "ads_failed": []}
     return {
         "updated": int(result.get("updated") or 0),
         "ads_failed": list(result.get("ads_failed") or []),
+        "failed": list(result.get("failed") or []),
     }
 
 
@@ -232,7 +358,10 @@ def _load_existing_tags(db_path: str, paths: List[str]) -> dict:
     from core.db import DocFinderDB
 
     db = DocFinderDB(db_path=db_path)
-    return db.get_tags_for(paths) or {}
+    try:
+        return db.get_tags_for(paths) or {}
+    finally:
+        db.close()
 
 
 def _load_item_summary(db_path: str, path: str) -> str:
@@ -250,584 +379,815 @@ def _load_item_summary(db_path: str, path: str) -> str:
         return ""
 
 
-def _update_manual_summary(db_path: str, path: str, summary: str) -> bool:
-    """只更新当前这一个文件的摘要，绝不连带相似文件。
+def _load_duplicate_copy_paths(db_path: str, paths: List[str]) -> List[str]:
+    """查找选中文件之外的同内容副本路径（仅在批量模式展示复选框）。"""
+    if len(paths) <= 1:
+        return []
+    try:
+        from core.db import DocFinderDB
 
-    优先使用 db.update_manual_summary（若该版本已提供）；否则回退到
-    db.upsert_item，并显式回填 manual_tags / ai_tags / ai_level 等字段。
-    """
+        selected_keys = {os.path.normpath(os.path.abspath(p)).casefold() for p in paths}
+        copy_paths: list[str] = []
+        seen = set(selected_keys)
+        db = DocFinderDB(db_path=db_path)
+        try:
+            for p in paths:
+                item = db.get_item(p)
+                chash = (item or {}).get("content_hash")
+                if not chash:
+                    continue
+                for dup in db.get_duplicates(chash, exclude_path=p) or []:
+                    dp = str(dup.get("path") or "")
+                    if not dp:
+                        continue
+                    key = os.path.normpath(os.path.abspath(dp)).casefold()
+                    if key not in seen:
+                        seen.add(key)
+                        copy_paths.append(dp)
+        finally:
+            db.close()
+        return copy_paths
+    except Exception:
+        return []
+
+
+def _update_manual_summary(db_path: str, path: str, summary: str, *, on_ads_failure=None) -> bool:
+    """Update just the selected file, allowing an existing file to be indexed."""
     from datetime import datetime, timezone
 
+    from core.ads_meta import read_meta
     from core.db import DocFinderDB
     from core.models import ItemMeta
 
-    db = DocFinderDB(db_path=db_path)
+    db = DocFinderDB(db_path)
     try:
-        updater = getattr(db, "update_manual_summary", None)
-        if callable(updater):
-            try:
-                # 兼容返回 None 的实现：只有明确返回 False 才视为失败
-                return updater(path, summary) is not False
-            except Exception:
-                pass  # 方法存在但执行失败时回退到 upsert_item
-
-        item = db.get_item(path)
-        if item is not None:
-            meta = ItemMeta(
-                manual_tags=list(item.get("manual_tags") or []),
-                ai_tags=list(item.get("ai_tags") or []),
-                summary=summary,
-                doc_date=item.get("doc_date") or "",
-                doc_type=item.get("doc_type") or "",
-                entities=list(item.get("entities") or []),
-                updated_at=datetime.now(timezone.utc).isoformat(),
-            )
+        if not os.path.isfile(path):
+            return False
+        if db.get_item(path) is None:
             db.upsert_item(
-                item["path"],
-                meta,
-                int(item.get("size") or 0),
-                float(item.get("mtime") or 0.0),
-                bool(item.get("is_dir")),
-                ai_level=item.get("ai_level") or "none",
+                path,
+                read_meta(path) or ItemMeta(updated_at=datetime.now(timezone.utc).isoformat()),
             )
-            return True
-
-        # 尚未入库：只针对当前路径建一条最小记录
-        try:
-            info = os.stat(path)
-            size, mtime = info.st_size, info.st_mtime
-        except OSError:
-            size, mtime = 0, 0.0
-        meta = ItemMeta(
-            summary=summary,
-            updated_at=datetime.now(timezone.utc).isoformat(),
-        )
-        db.upsert_item(path, meta, size, mtime, False)
-        return True
+        return db.update_manual_summary(path, summary, on_ads_failure=on_ads_failure)
     finally:
         db.close()
 
 
-def _show_tag_dialog(paths: List[str], db_path: str, master=None) -> None:
-    """构建并显示批量打标窗口（master 为 None 时自建 root 并进入 mainloop）。"""
+# --------------------------------------------------------------------------- #
+# V3 打标窗（手册 4.5：严格复用 ui/kit 与 ui/theme，零硬编码 Hex）
+# --------------------------------------------------------------------------- #
+def _type_badge_for_path(path: str) -> tuple[str, str]:
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".doc", ".docx"):
+        return "W", "word"
+    if ext in (".xls", ".xlsx", ".csv"):
+        return "X", "excel"
+    if ext in (".ppt", ".pptx"):
+        return "P", "ppt"
+    if ext == ".pdf":
+        return "PDF", "pdf"
+    return "F", "other"
+
+
+def _show_tag_dialog(
+    paths: List[str],
+    db_path: str,
+    master=None,
+    *,
+    is_reading: bool = False,
+) -> None:
+    """构建并显示 V3 打标窗口（单文件 / 批量统一采用暂存 → 保存模型）。"""
     import tkinter as tk
-    from tkinter import ttk
+    from tkinter import font as tkfont, ttk
+
+    from ui import copy_text as copy
+    from ui.app_icon import apply_window_icon
+    from ui.kit.dialogs import DfConfirmSheet
+    from ui.kit.dpi import center_window, init_dpi_awareness, sync_scale
+    from ui.kit.scroll import DfScrollFrame
+    from ui.kit.style import apply_v3_style
+    from ui.kit.widgets import DfBadge, DfButton, DfCard, DfChip
+    from ui.theme import COLORS as C, RADIUS, S, SPACE, STATUS_PILLS, font_tuple
 
     paths = _normalize_paths(paths)
     own_root = master is None
+    if own_root:
+        init_dpi_awareness()
     win = tk.Tk() if own_root else tk.Toplevel(master)
+    win.withdraw()
+    if own_root:
+        sync_scale(win)
+        apply_v3_style(win)
     apply_window_icon(win)
-    win.title("DocFinder · 查看/修改文件信息")
-    win.configure(bg=_BG)
-    win.resizable(False, False)
 
-    names = [os.path.basename(p.rstrip("\\/")) or p for p in paths]
     head_count = len(paths)
     single_file = head_count == 1
-    pending = []
+    names = [os.path.basename(p.rstrip("\\/")) or p for p in paths]
+    win.title(
+        copy.TAG_SINGLE_TITLE
+        if single_file
+        else copy.TAG_BATCH_TITLE_FMT.format(count=head_count)
+    )
+    win.configure(bg=C["bg.page"])
+    win.resizable(False, False)
+
+    # 读取已有标签、摘要、常用标签与同内容副本
+    manual_counts: dict[str, int] = {}
+    manual_spelling: dict[str, str] = {}
+    ai_counts: dict[str, int] = {}
+    ai_spelling: dict[str, str] = {}
+    load_error = ""
+    try:
+        tag_map = _load_existing_tags(db_path, paths)
+    except Exception as exc:
+        tag_map = {}
+        load_error = copy.TAG_LOAD_ERROR.format(exc=exc)
+
+    for info in tag_map.values():
+        for tag in info.get("manual") or []:
+            tag_s = str(tag).strip()
+            if not tag_s:
+                continue
+            key = tag_s.casefold()
+            manual_spelling.setdefault(key, tag_s)
+            manual_counts[key] = manual_counts.get(key, 0) + 1
+        for tag in info.get("ai") or []:
+            tag_s = str(tag).strip()
+            if not tag_s:
+                continue
+            key = tag_s.casefold()
+            if key in manual_spelling:
+                continue
+            ai_spelling.setdefault(key, tag_s)
+            ai_counts[key] = ai_counts.get(key, 0) + 1
+
+    original_summary = _load_item_summary(db_path, paths[0]) if single_file and paths else ""
+    duplicate_copies = _load_duplicate_copy_paths(db_path, paths) if not single_file else []
+    history_tags = _load_history_tags(db_path, limit=16)
+
+    state = TagStagingState(
+        total_files=max(1, head_count),
+        manual_counts=manual_counts,
+        manual_spelling=manual_spelling,
+        original_summary=original_summary,
+        summary_editable=single_file and not is_reading,
+    )
+    state.copy_count = len(duplicate_copies)
+
+    pending_jobs: list[str] = []
 
     def _after(ms: int, func):
-        """登记定时任务，窗口销毁时统一取消，避免残留 Tcl 回调报错。"""
         try:
             tid = win.after(ms, func)
-            pending.append(tid)
+            pending_jobs.append(tid)
             return tid
         except Exception:
             return None
 
-    outer = tk.Frame(win, bg=_BG, padx=16, pady=14)
-    outer.pack(fill="both", expand=True)
+    # 主容器（底部固定按钮行 + 上方主体）
+    footer = tk.Frame(win, bg=C["bg.page"], bd=0)
+    footer.pack(side="bottom", fill="x", padx=S(SPACE["xl"]), pady=(S(SPACE["s"]), S(SPACE["l"])))
 
-    # ---- 卡片：选中项目 ----
-    card = tk.Frame(outer, bg=_CARD, highlightbackground=_BORDER, highlightthickness=1)
-    card.pack(fill="x")
-
-    tk.Label(
-        card,
-        text=f"已选中 {head_count} 个项目",
-        font=_TITLE_FONT,
-        bg=_CARD,
-        fg=_TEXT,
-        anchor="w",
-    ).pack(fill="x", padx=14, pady=(12, 2))
-
-    shown = names[:5]
-    lines = [f"{i + 1}. {n}" for i, n in enumerate(shown)]
-    if head_count > len(shown):
-        lines.append(f"… 等 {head_count - len(shown)} 项")
-    item_text = "\n".join(lines) if lines else "（未接收到路径）"
-    tk.Label(
-        card,
-        text=item_text,
-        font=_UI_FONT_SM,
-        bg=_CARD,
-        fg=_MUTED,
+    status_var = tk.StringVar(value=state.preview_text())
+    status_label = tk.Label(
+        footer,
+        textvariable=status_var,
+        font=font_tuple("caption"),
+        bg=C["bg.page"],
+        fg=C["text.secondary"],
         anchor="w",
         justify="left",
-    ).pack(fill="x", padx=16, pady=(0, 10))
+        wraplength=S(480),
+        bd=0,
+    )
+    status_label.pack(fill="x", pady=(0, S(SPACE["s"])))
 
-    if paths:
-        base = os.path.dirname(paths[0]) or paths[0]
+    btn_row = tk.Frame(footer, bg=C["bg.page"], bd=0)
+    btn_row.pack(fill="x")
+
+    scroll = DfScrollFrame(win)
+    scroll.configure(bg=C["bg.page"])
+    scroll.canvas.configure(bg=C["bg.page"])
+    scroll.content.configure(bg=C["bg.page"])
+    scroll.pack(fill="both", expand=True, padx=S(SPACE["xl"]), pady=(S(SPACE["l"]), 0))
+    outer = scroll.content
+
+    # ---- 1. 顶部文件头 ----
+    if single_file and paths:
+        header_card = DfCard(outer, padx=S(SPACE["m"]), pady=S(SPACE["m"]))
+        header_card.pack(fill="x", pady=(0, S(SPACE["m"])))
+        row = tk.Frame(header_card, bg=C["bg.surface"], bd=0)
+        row.pack(fill="x")
+        _badge_txt, badge_key = _type_badge_for_path(paths[0])
+        try:
+            DfBadge(row, badge_key).pack(side="left", anchor="n", padx=(0, S(SPACE["s"])))
+        except Exception:
+            tk.Label(
+                row,
+                text=_badge_txt,
+                font=font_tuple("caption"),
+                bg=C["primary.soft"],
+                fg=C["primary.pressed"],
+                padx=S(6),
+                pady=S(2),
+                bd=0,
+            ).pack(side="left", anchor="n", padx=(0, S(SPACE["s"])))
+        info_col = tk.Frame(row, bg=C["bg.surface"], bd=0)
+        info_col.pack(side="left", fill="x", expand=True)
         tk.Label(
-            card,
-            text=f"位置：{base}",
-            font=_UI_FONT_SM,
-            bg=_CARD,
-            fg="#9AA2B1",
+            info_col,
+            text=names[0],
+            font=font_tuple("bodyStrong"),
+            bg=C["bg.surface"],
+            fg=C["text.primary"],
             anchor="w",
-        ).pack(fill="x", padx=16, pady=(0, 12))
+            justify="left",
+            wraplength=S(410),
+            bd=0,
+        ).pack(fill="x")
+        tk.Label(
+            info_col,
+            text=os.path.dirname(paths[0]) or paths[0],
+            font=font_tuple("caption"),
+            bg=C["bg.surface"],
+            fg=C["text.secondary"],
+            anchor="w",
+            justify="left",
+            wraplength=S(410),
+            bd=0,
+        ).pack(fill="x", pady=(S(2), 0))
+    else:
+        batch_open = {"value": False}
+        header_card = DfCard(outer, padx=S(SPACE["s"]), pady=S(SPACE["s"]))
+        header_card.pack(fill="x", pady=(0, S(SPACE["m"])))
+        file_list_box = tk.Frame(header_card, bg=C["bg.surface"], bd=0)
 
-    # ---- 当前已有标签（Bug 2：回显 + 点击 × 移除）----
-    existing_head = tk.Label(
-        outer,
-        text="当前已有标签",
-        font=_UI_FONT_SM,
-        bg=_BG,
-        fg=_MUTED,
-        anchor="w",
+        def _toggle_batch_files() -> None:
+            batch_open["value"] = not batch_open["value"]
+            if batch_open["value"]:
+                toggle_btn.set_text(copy.TAG_BATCH_FILES_OPEN_FMT.format(count=head_count))
+                file_list_box.pack(fill="x", pady=(S(SPACE["xs"]), 0))
+            else:
+                toggle_btn.set_text(copy.TAG_BATCH_FILES_TOGGLE_FMT.format(count=head_count))
+                file_list_box.pack_forget()
+
+        toggle_btn = DfButton(
+            header_card,
+            copy.TAG_BATCH_FILES_TOGGLE_FMT.format(count=head_count),
+            _toggle_batch_files,
+            variant="link",
+            size="sm",
+            background=C["bg.surface"],
+        )
+        toggle_btn.pack(anchor="w")
+
+        shown = names[:12]
+        lines = [f"{idx + 1}. {n}" for idx, n in enumerate(shown)]
+        if head_count > len(shown):
+            lines.append(copy.TAG_MORE_ITEMS.format(count=head_count - len(shown)))
+        tk.Label(
+            file_list_box,
+            text="\n".join(lines) if lines else copy.TAG_NO_PATHS,
+            font=font_tuple("caption"),
+            bg=C["bg.surface"],
+            fg=C["text.secondary"],
+            anchor="w",
+            justify="left",
+            bd=0,
+        ).pack(fill="x", padx=S(SPACE["s"]), pady=(0, S(SPACE["xs"])))
+
+    # ---- 分隔标题辅助 ----
+    def _section_header(title: str) -> None:
+        sec = tk.Frame(outer, bg=C["bg.page"], bd=0)
+        sec.pack(fill="x", pady=(S(SPACE["m"]), S(SPACE["xs"])))
+        tk.Label(
+            sec,
+            text=title,
+            font=font_tuple("bodyStrong"),
+            bg=C["bg.page"],
+            fg=C["text.primary"],
+            anchor="w",
+            bd=0,
+        ).pack(side="left")
+
+    # ---- 流式胶囊辅助 ----
+    def _make_flow(parent: tk.Widget, max_width: int = 468):
+        box_state = {"row": None, "used": 0}
+        cap_font = tkfont.Font(root=win, font=font_tuple("caption"))
+
+        def add_widget(factory, text_for_width: str, extra_px: int = 26):
+            width = cap_font.measure(text_for_width) + S(extra_px)
+            limit = S(max_width)
+            row = box_state["row"]
+            if row is None or (box_state["used"] > 0 and box_state["used"] + width > limit):
+                row = tk.Frame(parent, bg=C["bg.page"], bd=0)
+                row.pack(fill="x", pady=(0, S(4)))
+                box_state["row"] = row
+                box_state["used"] = 0
+            widget = factory(row)
+            widget.pack(side="left", padx=(0, S(6)))
+            box_state["used"] += width + S(6)
+            return widget
+
+        return add_widget
+
+    def _dashed_chip(parent: tk.Widget, text: str, command) -> tk.Canvas:
+        """Canvas pill with a true dashed border for staged-to-add tags."""
+        cap_font = tkfont.Font(root=win, font=font_tuple("caption"))
+        w = cap_font.measure(text) + S(20)
+        h = S(24)
+        canvas = tk.Canvas(
+            parent,
+            width=w,
+            height=h,
+            bd=0,
+            highlightthickness=0,
+            bg=C["bg.page"],
+            cursor="hand2",
+        )
+        canvas.create_rectangle(
+            S(1),
+            S(1),
+            w - S(2),
+            h - S(2),
+            fill=C["primary.soft"],
+            outline=C["primary"],
+            width=S(1),
+            dash=(4, 2),
+        )
+        canvas.create_text(
+            w // 2,
+            h // 2,
+            text=text,
+            fill=C["primary.pressed"],
+            font=font_tuple("caption"),
+        )
+        canvas.bind("<ButtonRelease-1>", lambda _e: command())
+        return canvas
+
+    def _manual_chip(
+        parent: tk.Widget,
+        text: str,
+        *,
+        removed: bool = False,
+        command=None,
+    ) -> tk.Canvas:
+        """Clickable chip for existing manual tags (solid blue; strikethrough danger when staged for removal)."""
+        base_font = font_tuple("caption")
+        font_obj = tkfont.Font(root=win, font=base_font)
+        if removed:
+            font_obj.configure(overstrike=True)
+        w = font_obj.measure(text) + S(18)
+        h = S(24)
+        bg_color = C["danger.soft"] if removed else C["primary.soft"]
+        fg_color = STATUS_PILLS["danger"]["fg"] if removed else C["primary.pressed"]
+        edge_color = C["danger.solid"] if removed else C["border.default"]
+        canvas = tk.Canvas(
+            parent,
+            width=w,
+            height=h,
+            bd=0,
+            highlightthickness=0,
+            bg=C["bg.page"],
+            cursor="hand2",
+        )
+        rect_id = canvas.create_rectangle(
+            S(1),
+            S(1),
+            w - S(2),
+            h - S(2),
+            fill=bg_color,
+            outline=edge_color,
+            width=S(1),
+        )
+        canvas.create_text(w // 2, h // 2, text=text, fill=fg_color, font=font_obj)
+        if command is not None:
+            canvas.bind("<ButtonRelease-1>", lambda _e: command())
+            canvas.bind(
+                "<Enter>",
+                lambda _e: canvas.itemconfigure(
+                    rect_id, fill=C["danger.soft"] if not removed else C["bg.hover"]
+                ),
+            )
+            canvas.bind("<Leave>", lambda _e: canvas.itemconfigure(rect_id, fill=bg_color))
+        return canvas
+
+    # ---- 2. 我的标签区 ----
+    _section_header(copy.TAG_SECTION_MINE_BATCH if not single_file else copy.TAG_SECTION_MINE)
+    mine_wrap = tk.Frame(outer, bg=C["bg.page"], bd=0)
+    mine_wrap.pack(fill="x")
+
+    # ---- 3. 标签输入框 + 添加按钮 ----
+    input_row = tk.Frame(outer, bg=C["bg.page"], bd=0)
+    input_row.pack(fill="x", pady=(S(SPACE["s"]), 0))
+    entry_var = tk.StringVar()
+    entry = ttk.Entry(input_row, textvariable=entry_var, style="Df.TEntry")
+    entry.pack(side="left", fill="x", expand=True, padx=(0, S(SPACE["s"])))
+
+    def _stage_from_entry(_event=None) -> str:
+        tags = split_tags(entry_var.get())
+        if tags:
+            state.stage_add(tags)
+            entry_var.set("")
+            _render_mine()
+            _sync_footer()
+        entry.focus_set()
+        return "break"
+
+    add_btn = DfButton(
+        input_row,
+        copy.TAG_ADD_BTN,
+        _stage_from_entry,
+        variant="secondary",
+        size="sm",
+        background=C["bg.page"],
     )
-    existing_head.pack(fill="x", pady=(12, 2))
+    add_btn.pack(side="right")
 
-    existing_wrap = tk.Frame(outer, bg=_BG)
-    existing_wrap.pack(fill="x")
-    existing_hint = tk.Label(
-        outer,
-        text="",
-        font=_UI_FONT_SM,
-        bg=_BG,
-        fg="#9AA2B1",
-        anchor="w",
-        justify="left",
-    )
+    # ---- 4. 常用历史标签（仅填入输入框，不自动变胶囊/不提交）----
+    if history_tags:
+        common_row = tk.Frame(outer, bg=C["bg.page"], bd=0)
+        common_row.pack(fill="x", pady=(S(SPACE["s"]), 0))
+        tk.Label(
+            common_row,
+            text=copy.TAG_COMMON_PREFIX,
+            font=font_tuple("caption"),
+            bg=C["bg.page"],
+            fg=C["text.secondary"],
+            anchor="w",
+            bd=0,
+        ).pack(anchor="w", pady=(0, S(2)))
+        common_wrap = tk.Frame(common_row, bg=C["bg.page"], bd=0)
+        common_wrap.pack(fill="x")
+        add_common = _make_flow(common_wrap)
 
-    # ---- 文件摘要（仅单选 1 个文件时可编辑）----
-    original_summary = ""
-    summary_text: Optional[tk.Text] = None
-    if single_file:
+        def _append_to_input(tag: str) -> None:
+            current = entry_var.get().strip()
+            existing = split_tags(current)
+            if tag.casefold() not in {t.casefold() for t in existing}:
+                entry_var.set(f"{current} {tag}".strip() if current else tag)
+            entry.icursor("end")
+            entry.focus_set()
+
+        for tag in history_tags:
+            add_common(
+                lambda r, t=tag: DfButton(
+                    r,
+                    t,
+                    lambda t=t: _append_to_input(t),
+                    variant="secondary",
+                    size="sm",
+                    background=C["bg.page"],
+                ),
+                tag,
+                extra_px=20,
+            )
+
         tk.Label(
             outer,
-            text="文件摘要（可手动修改）",
-            font=_UI_FONT_SM,
-            bg=_BG,
-            fg=_MUTED,
+            text=copy.TAG_COMMON_HINT,
+            font=font_tuple("caption"),
+            bg=C["bg.page"],
+            fg=C["text.tertiary"],
             anchor="w",
-        ).pack(fill="x", pady=(12, 4))
+            bd=0,
+        ).pack(fill="x", pady=(S(2), 0))
 
+    # ---- 5. AI 标签区（只读，无 ×）----
+    _section_header(copy.TAG_SECTION_AI_BATCH if not single_file else copy.TAG_SECTION_AI)
+    ai_wrap = tk.Frame(outer, bg=C["bg.page"], bd=0)
+    ai_wrap.pack(fill="x")
+    ai_keys = sorted(ai_counts, key=lambda k: (-ai_counts[k], k))
+    if ai_keys:
+        add_ai = _make_flow(ai_wrap)
+        for key in ai_keys:
+            tag = ai_spelling[key]
+            suffix = f" {ai_counts[key]}/{head_count}" if not single_file else ""
+            label_text = f"{tag}{suffix}"
+            add_ai(
+                lambda r, txt=label_text: DfChip(r, txt, token="ai", locked=True),
+                label_text + copy.TAG_AI_LOCK_SUFFIX,
+                extra_px=28,
+            )
+    else:
+        tk.Label(
+            ai_wrap,
+            text=copy.TAG_NONE_AI,
+            font=font_tuple("caption"),
+            bg=C["bg.page"],
+            fg=C["text.tertiary"],
+            anchor="w",
+            bd=0,
+        ).pack(anchor="w")
+
+    # ---- 6. 摘要区（单文件可编辑；批量仅提示）----
+    summary_text: Optional[tk.Text] = None
+    if single_file:
+        _section_header(copy.TAG_SECTION_SUMMARY)
+        if is_reading:
+            tk.Label(
+                outer,
+                text=copy.TAG_SUMMARY_READING_LOCKED,
+                font=font_tuple("caption"),
+                bg=C["bg.page"],
+                fg=STATUS_PILLS["ai"]["fg"],
+                anchor="w",
+                bd=0,
+            ).pack(fill="x", pady=(0, S(4)))
         summary_box = tk.Frame(
-            outer, bg=_CARD, highlightbackground=_BORDER, highlightthickness=1
+            outer,
+            bg=C["bg.surface"],
+            highlightbackground=C["border.default"],
+            highlightthickness=S(1),
+            bd=0,
         )
         summary_box.pack(fill="x")
         summary_text = tk.Text(
             summary_box,
             height=4,
             wrap="word",
-            font=_UI_FONT,
-            bg=_CARD,
-            fg=_TEXT,
+            font=font_tuple("body"),
+            bg=C["bg.subtle"] if is_reading else C["bg.surface"],
+            fg=C["text.secondary"] if is_reading else C["text.primary"],
             relief="flat",
             bd=0,
             highlightthickness=0,
-            insertbackground=_TEXT,
-            padx=8,
-            pady=6,
+            insertbackground=C["text.primary"],
+            padx=S(8),
+            pady=S(6),
             undo=True,
         )
         summary_text.pack(fill="both", expand=True)
-
-        original_summary = _load_item_summary(db_path, paths[0])
         if original_summary:
             summary_text.insert("1.0", original_summary)
+        if is_reading:
+            summary_text.configure(state="disabled")
+        else:
+            def _on_summary_key(_event=None) -> None:
+                if summary_text is not None:
+                    state.set_summary(summary_text.get("1.0", "end-1c"))
+                    _sync_footer()
 
-    # ---- 输入区 ----
-    tk.Label(
-        outer,
-        text="输入标签（空格或逗号分隔多个）",
-        font=_UI_FONT_SM,
-        bg=_BG,
-        fg=_MUTED,
-        anchor="w",
-    ).pack(fill="x", pady=(12, 4))
-
-    entry_var = tk.StringVar()
-    entry = tk.Entry(
-        outer,
-        textvariable=entry_var,
-        font=_UI_FONT,
-        bg=_CARD,
-        fg=_TEXT,
-        relief="flat",
-        highlightthickness=1,
-        highlightbackground=_BORDER,
-        highlightcolor=_ACCENT,
-        insertbackground=_TEXT,
-    )
-    entry.pack(fill="x", ipady=6)
-
-    # ---- 常用历史标签 ----
-    history = _load_history_tags(db_path)
-    if history:
+            summary_text.bind("<KeyRelease>", _on_summary_key)
+    else:
         tk.Label(
             outer,
-            text="常用标签",
-            font=_UI_FONT_SM,
-            bg=_BG,
-            fg=_MUTED,
+            text=copy.TAG_BATCH_NO_SUMMARY,
+            font=font_tuple("caption"),
+            bg=C["bg.page"],
+            fg=C["text.tertiary"],
             anchor="w",
-        ).pack(fill="x", pady=(12, 4))
-        chip_wrap = tk.Frame(outer, bg=_BG)
-        chip_wrap.pack(fill="x")
-        for idx, tag in enumerate(history):
-            chip = tk.Button(
-                chip_wrap,
-                text=tag,
-                font=_UI_FONT_SM,
-                bg="#EAF0FB",
-                fg="#1F4FA8",
-                activebackground="#D9E4F8",
-                activeforeground="#1F4FA8",
-                relief="flat",
-                bd=0,
-                padx=9,
-                pady=3,
-                cursor="hand2",
-                command=lambda t=tag: _add_token(t),
+            bd=0,
+        ).pack(fill="x", pady=(S(SPACE["m"]), 0))
+
+        if duplicate_copies:
+            copies_var = tk.BooleanVar(value=False)
+
+            def _on_copies_toggle() -> None:
+                state.include_copies = bool(copies_var.get())
+                _sync_footer()
+
+            cb = ttk.Checkbutton(
+                outer,
+                text=copy.TAG_INCLUDE_COPIES_FMT.format(count=len(duplicate_copies)),
+                variable=copies_var,
+                command=_on_copies_toggle,
+                style="Df.Page.TCheckbutton",
             )
-            chip.grid(row=idx // 4, column=idx % 4, padx=(0, 6), pady=3, sticky="w")
-        chip_wrap.grid_columnconfigure(3, weight=1)
+            cb.pack(anchor="w", pady=(S(SPACE["s"]), 0))
 
-    def _add_token(tag: str) -> None:
-        current = split_tags(entry_var.get())
-        current.append(tag)
-        entry_var.set(" ".join(current))
-        entry.icursor("end")
-        entry.focus_set()
+    # ---- 渲染「我的标签」区（已有 + 待移除 + 待补齐 + 待添加）----
+    def _render_mine() -> None:
+        for child in list(mine_wrap.winfo_children()):
+            child.destroy()
+        if load_error:
+            tk.Label(
+                mine_wrap,
+                text=load_error,
+                font=font_tuple("caption"),
+                bg=C["bg.page"],
+                fg=C["danger.solid"],
+                anchor="w",
+                bd=0,
+            ).pack(anchor="w")
+            return
 
-    # ---- 状态与按钮 ----
-    status_var = tk.StringVar(
-        value=(
-            "回车 = 保存标签与摘要 · 标签上的 × 可移除 · Esc 关闭"
-            if single_file
-            else "回车 = 保存标签 · 标签上的 × 可移除 · Esc 关闭"
-        )
-    )
-    status = tk.Label(
-        outer,
-        textvariable=status_var,
-        font=_UI_FONT_SM,
-        bg=_BG,
-        fg=_MUTED,
-        anchor="w",
-        justify="left",
-    )
-    status.pack(fill="x", pady=(12, 8))
+        manual_keys = sorted(state.manual_counts, key=lambda k: (-state.manual_counts[k], k))
+        if not manual_keys and not state.pending_add:
+            tip = copy.TAG_FILE_HAS_NO_TAGS if single_file else copy.TAG_SELECTION_HAS_NO_TAGS
+            tk.Label(
+                mine_wrap,
+                text=tip,
+                font=font_tuple("caption"),
+                bg=C["bg.page"],
+                fg=C["text.tertiary"],
+                anchor="w",
+                bd=0,
+            ).pack(anchor="w")
+            return
 
-    btn_row = tk.Frame(outer, bg=_BG)
-    btn_row.pack(fill="x")
+        add_flow = _make_flow(mine_wrap)
+        for key in manual_keys:
+            tag = state.manual_spelling[key]
+            count = state.manual_counts[key]
+            is_removed = key in state.pending_remove
+            is_filled = key in state.pending_fill
+            if not single_file:
+                cov = f" {count}→{head_count}" if is_filled else f" {count}/{head_count}"
+            else:
+                cov = ""
+            chip_text = f"{tag}{cov} ×"
 
-    def _set_status(text: str, error: bool = False, success: bool = False) -> None:
+            def _toggle_rem(t=tag):
+                state.toggle_remove(t)
+                _render_mine()
+                _sync_footer()
+
+            add_flow(
+                lambda r, txt=chip_text, rem=is_removed, fn=_toggle_rem: _manual_chip(
+                    r, txt, removed=rem, command=fn
+                ),
+                chip_text,
+                extra_px=20,
+            )
+            if not single_file and 0 < count < head_count and not is_removed:
+                btn_txt = copy.TAG_FILL_ALL_UNDO_BTN if is_filled else copy.TAG_FILL_ALL_BTN
+
+                def _toggle_fill(t=tag):
+                    state.toggle_fill_all(t)
+                    _render_mine()
+                    _sync_footer()
+
+                add_flow(
+                    lambda r, txt=btn_txt, fn=_toggle_fill: DfButton(
+                        r, txt, fn, variant="link", size="sm", background=C["bg.page"]
+                    ),
+                    btn_txt,
+                    extra_px=12,
+                )
+
+        for key, tag in list(state.pending_add.items()):
+            cov = f" 0→{head_count}" if not single_file else ""
+            chip_text = f"{tag}{cov} ×"
+
+            def _undo_add(t=tag):
+                state.unstage_add(t)
+                _render_mine()
+                _sync_footer()
+
+            add_flow(
+                lambda r, txt=chip_text, fn=_undo_add: _dashed_chip(r, txt, fn),
+                chip_text,
+                extra_px=22,
+            )
+
+    # ---- 底部状态与按钮 ----
+    def _set_status(text: str, *, error: bool = False, success: bool = False) -> None:
         status_var.set(text)
         if error:
-            status.configure(fg=_DANGER)
+            status_label.configure(fg=C["danger.solid"])
         elif success:
-            status.configure(fg="#15803D")
+            status_label.configure(fg=STATUS_PILLS["success"]["fg"])
         else:
-            status.configure(fg=_MUTED)
+            status_label.configure(fg=C["text.secondary"])
 
-    def _save_message(updated: int, ads_failed: List[str]) -> str:
-        """统一结果文案：「已保存 N 项」/「已保存 N 项（其中 M 项…已保存在数据库）」。"""
-        if updated <= 0:
-            return "没有文件被更新（文件可能已被移动或删除）"
-        if ads_failed:
-            return (
-                f"已保存 {updated} 项（其中 {len(ads_failed)} 项不支持隐形标签，"
-                "已保存在数据库）"
-            )
-        return f"已保存 {updated} 项"
+    def _sync_footer() -> None:
+        _set_status(state.preview_text())
+        save_btn.set_enabled(state.has_changes())
 
-    def _refit() -> None:
-        """已有标签区高度会变化，重新适应窗口尺寸但保持位置不跳。"""
-        try:
-            win.update_idletasks()
-            w = max(520, win.winfo_reqwidth())
-            h = win.winfo_reqheight()
-            win.geometry(f"{w}x{h}+{max(0, win.winfo_x())}+{max(0, win.winfo_y())}")
-        except Exception:
-            pass
-
-    def _chip_flow(parent):
-        """简易流式布局：返回 add(factory, width)，自动按宽度换行。"""
-        state = {"row": None, "used": 0}
-
-        def add(factory, width: int):
-            row = state["row"]
-            if row is None or state["used"] + width > 470:
-                row = tk.Frame(parent, bg=_BG)
-                row.pack(fill="x")
-                state["row"] = row
-                state["used"] = 0
-            chip = factory(row)
-            chip.pack(side="left", padx=(0, 6), pady=3)
-            state["used"] += width + 6
-            return chip
-
-        return add
-
-    def _text_width(text: str) -> int:
-        return sum(13 if ord(ch) > 127 else 7 for ch in text) + 30
-
-    def _render_existing() -> None:
-        for child in list(existing_wrap.winfo_children()):
-            child.destroy()
-        existing_hint.pack_forget()
-        try:
-            tag_map = _load_existing_tags(db_path, paths)
-        except Exception as exc:
-            existing_hint.configure(text=f"读取已有标签失败：{exc}", fg=_DANGER)
-            existing_hint.pack(fill="x", pady=(2, 0))
-            return
-
-        manual_counts: dict = {}
-        manual_spelling: dict = {}
-        ai_counts: dict = {}
-        ai_spelling: dict = {}
-        for info in tag_map.values():
-            for tag in info.get("manual") or []:
-                tag = str(tag)
-                key = tag.casefold()
-                manual_spelling.setdefault(key, tag)
-                manual_counts[key] = manual_counts.get(key, 0) + 1
-            for tag in info.get("ai") or []:
-                tag = str(tag)
-                key = tag.casefold()
-                if key in manual_spelling:
-                    continue  # 手动标签优先，避免重复展示
-                ai_spelling.setdefault(key, tag)
-                ai_counts[key] = ai_counts.get(key, 0) + 1
-
-        total = head_count
-        multi = len(paths) > 1
-        add_manual = _chip_flow(existing_wrap)
-        add_ai = _chip_flow(existing_wrap)
-
-        def _remove(tag: str) -> None:
-            try:
-                result = _apply_tags(db_path, paths, [], [tag])
-            except Exception as exc:
-                _set_status(f"移除失败：{exc}", error=True)
-                return
-            updated = result["updated"]
-            ads_failed = result["ads_failed"]
-            message = f"已移除标签「{tag}」，影响 {updated} 项"
-            if ads_failed:
-                message += (
-                    f"（其中 {len(ads_failed)} 项不支持隐形标签，已保存在数据库）"
-                )
-            _set_status(message, success=updated > 0)
-            _render_existing()
-            _refit()
-
-        manual_keys = sorted(manual_counts, key=lambda k: (-manual_counts[k], k))
-        for key in manual_keys:
-            tag = manual_spelling[key]
-            suffix = f" {manual_counts[key]}/{total}" if multi else ""
-            text = f"{tag}{suffix}  ×"
-            chip = add_manual(
-                lambda row, t=tag, txt=text: tk.Button(
-                    row,
-                    text=txt,
-                    font=_UI_FONT_SM,
-                    bg="#E8EEF9",
-                    fg="#1F3F7A",
-                    activebackground="#D6E2F5",
-                    activeforeground="#1F3F7A",
-                    relief="flat",
-                    bd=0,
-                    padx=8,
-                    pady=3,
-                    cursor="hand2",
-                    command=lambda t=t: _remove(t),
-                ),
-                _text_width(text),
-            )
-            chip.bind("<Enter>", lambda _e, w=chip: w.configure(bg="#FBE3DE"))
-            chip.bind("<Leave>", lambda _e, w=chip: w.configure(bg="#E8EEF9"))
-
-        ai_keys = sorted(ai_counts, key=lambda k: (-ai_counts[k], k))
-        for key in ai_keys:
-            tag = ai_spelling[key]
-            suffix = f" {ai_counts[key]}/{total}" if multi else ""
-            text = f"{tag}{suffix} · AI"
-            add_ai(
-                lambda row, txt=text: tk.Label(
-                    row,
-                    text=txt,
-                    font=_UI_FONT_SM,
-                    bg="#EDEFF4",
-                    fg="#8A92A3",
-                    padx=8,
-                    pady=3,
-                ),
-                _text_width(text),
-            )
-
-        if not manual_keys and not ai_keys:
-            tip = "该文件暂无标签，可在下方输入框添加。" if not multi else "所选文件暂无标签。"
-            existing_hint.configure(text=tip, fg="#9AA2B1")
-            existing_hint.pack(fill="x", pady=(2, 0))
-            return
-
-        if multi:
-            existing_hint.configure(
-                text="蓝色 = 手动标签（点击 × 移除，n/总数 表示带有该标签的文件数）；灰色 = AI 标签（只读）",
-                fg="#9AA2B1",
-            )
-            existing_hint.pack(fill="x", pady=(2, 0))
-        elif ai_keys:
-            existing_hint.configure(text="灰色为 AI 标签，只读；蓝色手动标签可点击 × 移除。", fg="#9AA2B1")
-            existing_hint.pack(fill="x", pady=(2, 0))
-
-    def _summary_value() -> str:
-        if summary_text is None:
-            return ""
-        try:
-            return summary_text.get("1.0", "end-1c")
-        except Exception:
-            return ""
-
-    def _summary_changed() -> bool:
-        return single_file and _summary_value().strip() != original_summary.strip()
-
-    def _save_summary() -> bool:
-        nonlocal original_summary
-        text = _summary_value().strip()
-        try:
-            ok = _update_manual_summary(db_path, paths[0], text)
-        except Exception as exc:
-            _set_status(f"摘要保存失败：{exc}", error=True)
-            return False
-        if ok:
-            original_summary = text
-            return True
-        _set_status("摘要保存失败：文件可能已被移动或删除", error=True)
-        return False
-
-    def _apply(mode: str) -> None:
-        tags = split_tags(entry_var.get())
-        summary_dirty = mode == "add" and _summary_changed()
-        if not tags and not summary_dirty:
-            if single_file and mode == "add":
-                _set_status("请输入标签，或修改摘要后点击保存", error=True)
-            else:
-                _set_status("请先输入标签", error=True)
-            entry.focus_set()
-            return
-
-        updated = 0
-        ads_failed: List[str] = []
-        if tags:
-            try:
-                result = _apply_tags(
-                    db_path,
-                    paths,
-                    tags if mode == "add" else [],
-                    [] if mode == "add" else tags,
-                )
-            except Exception as exc:  # 数据库未就绪时给出可读提示
-                _set_status(f"保存失败：{exc}", error=True)
-                return
-            updated = result["updated"]
-            ads_failed = result["ads_failed"]
-
-        summary_saved = False
-        summary_error = False
-        if summary_dirty:
-            summary_saved = _save_summary()
-            summary_error = not summary_saved
-
-        parts: List[str] = []
-        if tags:
-            part = _save_message(updated, ads_failed)
-            if mode == "add" and updated > 0:
-                part += f"：{'、'.join(tags)}"
-            parts.append(part)
-        if summary_saved:
-            parts.append("摘要已更新")
-        elif summary_error:
-            parts.append("摘要未保存")
-        message = "；".join(parts) or "没有需要保存的修改"
-
-        success = updated > 0 or summary_saved
-        _set_status(message, error=not success, success=success)
-
-        if success:
-            if mode == "add" and tags:
-                entry_var.set("")
-            cancel_btn.configure(text="关闭")
-            _render_existing()
-            _refit()
-            entry.focus_set()
-
-    def _close() -> None:
-        for tid in list(pending):
+    def _destroy_now() -> None:
+        for tid in list(pending_jobs):
             try:
                 win.after_cancel(tid)
             except Exception:
                 pass
-        pending.clear()
+        pending_jobs.clear()
         try:
             win.destroy()
         except Exception:
             pass
 
-    def _make_button(text: str, bg: str, fg: str, hover: str, cmd) -> tk.Button:
-        btn = tk.Button(
-            btn_row,
-            text=text,
-            font=_UI_FONT,
-            bg=bg,
-            fg=fg,
-            activebackground=hover,
-            activeforeground=fg,
-            relief="flat",
-            bd=0,
-            padx=16,
-            pady=7,
-            cursor="hand2",
-            command=cmd,
-        )
-        btn.bind("<Enter>", lambda _e: btn.configure(bg=hover))
-        btn.bind("<Leave>", lambda _e: btn.configure(bg=bg))
-        return btn
+    def _request_close() -> None:
+        if state.has_changes():
+            confirmed = {"discard": False}
 
-    cancel_btn = _make_button("取消", "#EEF1F6", _MUTED, "#E2E7F0", _close)
-    cancel_btn.pack(side="right", padx=(8, 0))
-    add_btn = _make_button("追加标签", _ACCENT, "#FFFFFF", _ACCENT_HOVER, lambda: _apply("add"))
-    add_btn.pack(side="right", padx=(8, 0))
-    remove_btn = _make_button("移除标签", "#FBEFE9", "#9A3412", "#F6E0D5", lambda: _apply("remove"))
-    remove_btn.pack(side="right")
+            def _do_discard():
+                confirmed["discard"] = True
 
-    entry.bind("<Return>", lambda _e: _apply("add"))
-    entry.bind("<KP_Enter>", lambda _e: _apply("add"))
-    win.bind("<Escape>", lambda _e: _close())
+            sheet = DfConfirmSheet(
+                win,
+                copy.TAG_DISCARD_TITLE,
+                copy.TAG_DISCARD_MSG,
+                confirm_text=copy.TAG_DISCARD_CONFIRM,
+                cancel_text=copy.TAG_KEEP_EDITING,
+                danger=True,
+                on_confirm=_do_discard,
+            )
+            win.wait_window(sheet)
+            if not confirmed["discard"]:
+                return
+        _destroy_now()
 
-    _render_existing()
+    def _save() -> None:
+        # 若输入框还有未回车的标签，一并暂存
+        leftover = split_tags(entry_var.get())
+        if leftover:
+            state.stage_add(leftover)
+            entry_var.set("")
+        if summary_text is not None and state.summary_editable:
+            state.set_summary(summary_text.get("1.0", "end-1c"))
+
+        if not state.has_changes():
+            return
+
+        add_tags, remove_tags, summary_dirty, new_summary = state.commit_plan()
+        target_paths = list(paths)
+        if not single_file and state.include_copies and duplicate_copies:
+            target_paths.extend(duplicate_copies)
+
+        ads_failed: list[str] = []
+        if add_tags or remove_tags:
+            try:
+                result = _apply_tags(db_path, target_paths, add_tags, remove_tags)
+            except Exception as exc:
+                _set_status(copy.TAG_SAVE_ERROR.format(exc=exc), error=True)
+                return
+            ads_failed.extend(result.get("ads_failed") or [])
+            failed = result.get("failed") or []
+            if failed:
+                first_path, first_err = failed[0]
+                _set_status(
+                    copy.TAG_FIRST_ERROR.format(
+                        failed_count=len(failed),
+                        count=os.path.basename(first_path),
+                        error=first_err,
+                    ),
+                    error=True,
+                )
+                return
+
+        if summary_dirty and paths:
+            summary_ads_failed: list[str] = []
+            try:
+                ok = _update_manual_summary(
+                    db_path, paths[0], new_summary, on_ads_failure=summary_ads_failed.append
+                )
+            except Exception as exc:
+                _set_status(copy.TAG_SUMMARY_SAVE_ERROR.format(exc=exc), error=True)
+                return
+            if not ok:
+                _set_status(copy.TAG_SUMMARY_FILE_MISSING, error=True)
+                return
+
+        _destroy_now()
+
+    save_btn = DfButton(
+        btn_row,
+        copy.TAG_SAVE_BTN,
+        _save,
+        variant="primary",
+        background=C["bg.page"],
+    )
+    save_btn.pack(side="right", padx=(S(SPACE["s"]), 0))
+    cancel_btn = DfButton(
+        btn_row,
+        copy.CANCEL,
+        _request_close,
+        variant="secondary",
+        background=C["bg.page"],
+    )
+    cancel_btn.pack(side="right")
+
+    entry.bind("<Return>", _stage_from_entry)
+    entry.bind("<KP_Enter>", _stage_from_entry)
+    win.bind("<Escape>", lambda _e: _request_close())
+    win.protocol("WM_DELETE_WINDOW", _request_close)
+
+    # 供自动化/测试检查的句柄
+    win._tag_state = state
+    win._tag_entry = entry
+    win._tag_save_btn = save_btn
+    win._tag_cancel_btn = cancel_btn
+
+    _render_mine()
+    _sync_footer()
 
     try:
         win.update_idletasks()
-        w = max(520, win.winfo_reqwidth())
-        h = win.winfo_reqheight()
-        sw = win.winfo_screenwidth()
-        sh = win.winfo_screenheight()
-        x = int((sw - w) / 2)
-        y = int((sh - h) / 2.4)
-        win.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+        w = S(520)
+        h = min(S(620), max(S(440), outer.winfo_reqheight() + footer.winfo_reqheight() + S(48)))
+        center_window(win, parent=master, width=w, height=h)
+        win.deiconify()
         win.attributes("-topmost", True)
         _after(700, lambda: _drop_topmost(win))
         win.lift()
         win.focus_force()
         entry.focus_set()
     except Exception:
-        pass
+        try:
+            win.deiconify()
+        except Exception:
+            pass
 
     if own_root:
         win.mainloop()
@@ -847,19 +1207,14 @@ def _drop_topmost(win) -> None:
 # 对外接口
 # --------------------------------------------------------------------------- #
 def launch_batch_tag_dialog(paths: List[str], db_path: str | None = None) -> List[str]:
-    """右键批量打标入口：单实例聚合后只弹出一个窗口。
-
-    返回最终参与打标的路径列表（供 main.py 调试/日志使用）。
-    """
+    """右键批量打标入口：单实例聚合后只弹出一个窗口。"""
     db_path = db_path or _default_db_path()
     seed = _normalize_paths(paths)
 
     server = _try_listen()
     if server is None:
-        # 已有实例在聚合：投递路径后立即退出
         if seed and _send_paths(seed):
             return []
-        # 端口被占但投递失败（例如上一个窗口已关闭）→ 自己单独开窗
         if seed:
             _show_tag_dialog(seed, db_path)
         return seed
@@ -878,16 +1233,27 @@ def launch_batch_tag_dialog(paths: List[str], db_path: str | None = None) -> Lis
     return merged
 
 
-def show_tag_dialog(paths: List[str], db_path: str | None = None, master=None) -> None:
-    """不聚合、直接在指定父窗口内弹出打标窗（供托盘界面「编辑标签」使用）。"""
-    _show_tag_dialog(_normalize_paths(paths), db_path or _default_db_path(), master=master)
+def show_tag_dialog(
+    paths: List[str],
+    db_path: str | None = None,
+    master=None,
+    *,
+    is_reading: bool = False,
+) -> None:
+    """不聚合、直接在指定父窗口内弹出打标窗（供主界面「编辑标签和摘要」使用）。"""
+    _show_tag_dialog(
+        _normalize_paths(paths),
+        db_path or _default_db_path(),
+        master=master,
+        is_reading=is_reading,
+    )
 
 
 def _default_db_path() -> str:
-    return os.path.join(get_app_dir(), "data", "docfinder.db")
+    return os.path.join(get_data_dir(), "docfinder.db")
 
 
-if __name__ == "__main__":  # 便于快速手测
+if __name__ == "__main__":
     import sys
 
     print(launch_batch_tag_dialog(sys.argv[1:]))

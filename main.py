@@ -2,19 +2,17 @@
 
 用法:
     python main.py                      启动托盘 + 搜索主窗口
-    python main.py --tag <path1> ...    右键批量打标（单实例 TCP 聚合）
+    python main.py --tag <path1> ...    右键批量打标（单实例 TCP 聚合，极速冷启动）
     python main.py --sync <dir1> ...    命令行同步目录到索引库
+    python main.py --cleanup            静默清理自启、右键菜单、快捷方式与托盘残留
 """
 
 from __future__ import annotations
 
-import argparse
 import os
-import socket
 import sys
-import threading
 
-from core.config import get_app_dir
+from core.config import get_data_dir, get_install_dir
 
 TRAY_ADDRESS = ("127.0.0.1", 48922)
 
@@ -32,20 +30,6 @@ def _set_app_user_model_id() -> None:
             pass
 
 
-def _enable_dpi_awareness() -> None:
-    if sys.platform != "win32":
-        return
-    try:
-        import ctypes
-
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
-
 def _safe_stdout() -> None:
     """pythonw 下 stdout 可能为 None，避免 print 崩溃。"""
     for stream in (sys.stdout, sys.stderr):
@@ -57,7 +41,7 @@ def _safe_stdout() -> None:
 
 
 def _db_path() -> str:
-    return os.path.join(get_app_dir(), "data", "docfinder.db")
+    return os.path.join(get_data_dir(), "docfinder.db")
 
 
 def ensure_db_dir() -> None:
@@ -67,7 +51,9 @@ def ensure_db_dir() -> None:
         pass
 
 
-def _serve_tray(listener, show_requested, stopping):
+def _serve_tray(listener, show_requested, stopping, quit_requested=None):
+    import socket
+
     while not stopping.is_set():
         try:
             connection, _ = listener.accept()
@@ -79,14 +65,21 @@ def _serve_tray(listener, show_requested, stopping):
             connection.settimeout(0.3)
             try:
                 with connection.makefile("rb") as request:
-                    if request.readline(6) == b"show\n":
+                    cmd = request.readline(8)
+                    if cmd == b"show\n":
                         show_requested.set()
+                        connection.sendall(b"ok\n")
+                    elif cmd == b"quit\n":
+                        if quit_requested is not None:
+                            quit_requested.set()
                         connection.sendall(b"ok\n")
             except OSError:
                 continue
 
 
 def _signal_existing_tray():
+    import socket
+
     try:
         with socket.create_connection(TRAY_ADDRESS, timeout=1) as connection:
             connection.sendall(b"show\n")
@@ -98,6 +91,9 @@ def _signal_existing_tray():
 
 
 def cmd_tray() -> int:
+    import socket
+    import threading
+
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
         if exclusive is not None:
@@ -110,18 +106,27 @@ def cmd_tray() -> int:
                 return 0
             from tkinter import messagebox
 
-            messagebox.showerror("DocFinder 无法启动", f"无法建立本地单实例连接：{exc}")
+            from ui import copy_text as copy
+
+            messagebox.showerror(copy.STARTUP_ERROR_TITLE, copy.STARTUP_CONNECT_ERROR.format(error=exc))
             return 1
 
         listener.settimeout(0.3)
-        show_requested, stopping = threading.Event(), threading.Event()
-        service = threading.Thread(target=_serve_tray, args=(listener, show_requested, stopping),
-                                   daemon=True)
+        show_requested, quit_requested, stopping = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        service = threading.Thread(
+            target=_serve_tray,
+            args=(listener, show_requested, stopping, quit_requested),
+            daemon=True,
+        )
         service.start()
         try:
             from ui.tray_app import run_tray_app
 
-            run_tray_app(_db_path(), show_requested=show_requested)
+            run_tray_app(_db_path(), show_requested=show_requested, quit_requested=quit_requested)
         finally:
             stopping.set()
     return 0
@@ -133,8 +138,9 @@ def cmd_tag(paths: list[str]) -> int:
     if not paths:
         print("--tag 需要至少一个文件或文件夹路径")
         return 2
-    merged = launch_batch_tag_dialog(paths, _db_path())
-    return 0 if merged is not None else 0
+    ensure_db_dir()
+    launch_batch_tag_dialog(paths, _db_path())
+    return 0
 
 
 def cmd_sync(dirs: list[str]) -> int:
@@ -151,6 +157,7 @@ def cmd_sync(dirs: list[str]) -> int:
     if not valid:
         print("没有可同步的有效目录")
         return 2
+    ensure_db_dir()
     db = DocFinderDB(_db_path())
     try:
         result = sync_directories(db, valid)
@@ -163,7 +170,16 @@ def cmd_sync(dirs: list[str]) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
+def cmd_cleanup() -> int:
+    from core.system_cleanup import cleanup_system_integration
+
+    cleanup_system_integration(get_install_dir())
+    return 0
+
+
+def build_parser():
+    import argparse
+
     parser = argparse.ArgumentParser(
         prog="DocFinder",
         description="轻量级 AI 文档版 Everything",
@@ -182,14 +198,40 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="命令行同步目录",
     )
+    parser.add_argument(
+        "--cleanup",
+        action="store_true",
+        help="静默清理自启动、右键菜单、快捷方式与托盘残留",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     _safe_stdout()
-    args = build_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    # Fast-path: --cleanup requires neither Tkinter nor database initialization.
+    if raw_argv == ["--cleanup"]:
+        return cmd_cleanup()
+
+    # Fast-path: --tag skips argparse, tray, and heavy engine modules for sub-second startup.
+    if raw_argv and raw_argv[0] == "--tag" and len(raw_argv) >= 2 and not any(
+        token in ("-h", "--help") for token in raw_argv[1:]
+    ):
+        from ui.kit.dpi import init_dpi_awareness
+
+        init_dpi_awareness()
+        _set_app_user_model_id()
+        return cmd_tag(raw_argv[1:])
+
+    args = build_parser().parse_args(raw_argv)
+    if args.cleanup:
+        return cmd_cleanup()
+
     ensure_db_dir()
-    _enable_dpi_awareness()
+    from ui.kit.dpi import init_dpi_awareness
+
+    init_dpi_awareness()
     _set_app_user_model_id()
 
     if args.tag:
