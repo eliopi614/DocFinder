@@ -1,0 +1,24 @@
+@echo off
+chcp 936 >nul 2>nul
+cd /d "%~dp0"
+
+rem 优先使用 pythonw.exe，无黑框启动托盘搜索窗口
+set "PYW="
+for %%P in (pythonw.exe) do if not defined PYW set "PYW=%%~$PATH:P"
+if not defined PYW if exist "%~dp0.venv\Scripts\pythonw.exe" set "PYW=%~dp0.venv\Scripts\pythonw.exe"
+if not defined PYW if exist "%~dp0venv\Scripts\pythonw.exe" set "PYW=%~dp0venv\Scripts\pythonw.exe"
+
+if defined PYW (
+    start "" "%PYW%" "%~dp0main.py"
+    exit /b 0
+)
+
+rem 回退到 python.exe（会带控制台窗口）
+where python >nul 2>nul
+if errorlevel 1 (
+    echo [DocFinder] 未找到 Python，请先安装 Python 3 并加入 PATH。
+    pause
+    exit /b 1
+)
+python "%~dp0main.py"
+exit /b 0

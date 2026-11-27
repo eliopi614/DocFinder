@@ -1,0 +1,48 @@
+﻿# DocFinder 右键菜单安装脚本（Windows PowerShell 5.1，免管理员权限）
+# 注册位置：
+#   HKCU:\Software\Classes\*\shell\DocFinderTag          → 文件
+#   HKCU:\Software\Classes\Directory\shell\DocFinderTag  → 文件夹
+# 点击后调用项目根目录下的 Tag-Files.bat "%1"
+
+$ErrorActionPreference = 'Stop'
+
+$ScriptDir   = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ProjectRoot = Split-Path -Parent $ScriptDir
+$TagBat      = Join-Path $ProjectRoot 'Tag-Files.bat'
+
+if (-not (Test-Path -LiteralPath $TagBat)) {
+    Write-Host "找不到 Tag-Files.bat：$TagBat" -ForegroundColor Red
+    Write-Host "请保持 scripts 目录与 Tag-Files.bat 在同一项目根目录下。" -ForegroundColor Yellow
+    exit 1
+}
+
+$MenuText     = 'DocFinder 打标签'
+$CommandValue = '"' + $TagBat + '" "%1"'
+$IconValue    = Join-Path $env:SystemRoot 'System32\shell32.dll'
+$IconValue    = $IconValue + ',43'
+
+function Register-DocFinderMenu {
+    param([string]$BasePath)
+
+    $verbPath = $BasePath + '\DocFinderTag'
+    $cmdPath  = $BasePath + '\DocFinderTag\command'
+
+    $verb = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($verbPath)
+    $verb.SetValue('', $MenuText, [Microsoft.Win32.RegistryValueKind]::String)
+    # Document = 每个选中项各启动一次进程（多选聚合由程序内部 TCP 端口完成）
+    $verb.SetValue('MultiSelectModel', 'Document', [Microsoft.Win32.RegistryValueKind]::String)
+    $verb.SetValue('Icon', $IconValue, [Microsoft.Win32.RegistryValueKind]::String)
+    $verb.Close()
+
+    $cmd = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($cmdPath)
+    $cmd.SetValue('', $CommandValue, [Microsoft.Win32.RegistryValueKind]::String)
+    $cmd.Close()
+}
+
+Register-DocFinderMenu 'Software\Classes\*\shell'
+Register-DocFinderMenu 'Software\Classes\Directory\shell'
+
+Write-Host 'DocFinder 右键菜单已安装（文件 + 文件夹，仅当前用户）。' -ForegroundColor Green
+Write-Host "命令：$CommandValue" -ForegroundColor Gray
+Write-Host '提示：Windows 11 需在右键菜单中点击「显示更多选项」才能看到该菜单项。' -ForegroundColor Yellow
+Write-Host '如需卸载，请运行 scripts\uninstall_context_menu.ps1' -ForegroundColor Gray

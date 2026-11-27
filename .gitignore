@@ -1,0 +1,19 @@
+# Local runtime data & user database (never commit)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.bak
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Internal dev prompts & temporary packages
+prompts/
+*.zip
+*.log
+.DS_Store
+Thumbs.db
