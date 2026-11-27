@@ -70,12 +70,13 @@ def _classify_batch(batch, doubao_exe, *, coarse=False, session_id=None):
 
 def classify_candidates_with_ai(candidates, doubao_exe=None, batch_size=15,
                                 cancelled=None, on_batch=None, *, on_progress=None,
-                                on_log=None, on_grouped=None, coarse=False):
+                                on_log=None, on_grouped=None, coarse=False,
+                                group_documents=group_similar_documents):
     if batch_size < 1:
         raise ValueError("batch_size 必须为正数")
     batch_size = min(batch_size, 15)
     result = {key: [] for key in (*_SECTIONS, "errors")}
-    groups = group_similar_documents(candidates)
+    groups = list(group_documents(candidates))
     total = sum(map(len, groups))
     batch_count = (len(groups) + batch_size - 1) // batch_size
     completed = successes = session_files = 0
@@ -125,6 +126,8 @@ def classify_candidates_with_ai(candidates, doubao_exe=None, batch_size=15,
                        f"待确认 {len(batch_result['need_review'])} 项、忽略 {len(batch_result['ignored'])} 项"
                        + (f"。摘要：{summary}" if summary else "。"))
         except DoubaoError as exc:
+            session_id = None
+            session_files = 0
             if exc.is_rate_limited:
                 if on_log:
                     on_log(RATE_LIMIT_MESSAGE)

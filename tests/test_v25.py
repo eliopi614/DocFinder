@@ -100,7 +100,7 @@ class V25Tests(unittest.TestCase):
             path.write_bytes(payload)
             os.utime(path, (mtime, mtime))
         self.assertEqual(compute_content_hash(old),
-                         f"{len(payload)}:{hashlib.sha1(payload[:4096]).hexdigest()}:{hashlib.sha1(payload[-4096:]).hexdigest()}")
+                         f"sha256:{len(payload)}:{hashlib.sha256(payload).hexdigest()}")
         import_documents(self.db, [{"path": old}, {"path": latest}])
         row, = self.db.search(limit=1, fold_duplicates=True)
         self.assertEqual((row["path"], row["duplicate_count"]), (str(latest), 1))

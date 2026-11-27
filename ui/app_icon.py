@@ -13,6 +13,8 @@ from __future__ import annotations
 import os
 import struct
 
+from ui import copy_text as copy
+
 _SIZE = 32
 _ICON_NAME = "docfinder.ico"
 
@@ -93,6 +95,9 @@ def _sample(x, y):
     """Return straight RGBA (0..255) for a single sub-pixel sample."""
     if not _in_rounded_rect(x, y, 0.5, 0.5, 31.5, 31.5, 7.0):
         return (0, 0, 0, 0)
+    # 1.4px crisp white outer ring so the blue icon stands out on blue/dark Windows 11 backgrounds.
+    if not _in_rounded_rect(x, y, 1.9, 1.9, 30.1, 30.1, 5.8):
+        return (*_WHITE, 255)
     if _in_magnifier(x, y):
         r, g, b = _GOLD
     elif _in_fold(x, y):
@@ -210,28 +215,75 @@ def _is_valid_ico(path: str) -> bool:
 
 
 def ensure_app_icon(app_dir: str) -> str:
-    """Ensure ``<app_dir>/data/docfinder.ico`` exists and is valid.
+    """Ensure ``docfinder.ico`` exists and is valid.
 
-    Generates (or regenerates) a 32x32 32-bit BGRA icon when missing or corrupt.
-    Returns the absolute icon path. Never raises for ordinary I/O problems — the
-    caller may still use the returned path (it is simply absent on failure).
+    In separated-install mode (``data_dir.txt`` pointer or ``{install}\\app`` layout),
+    writes into ``<data_dir>/docfinder.ico`` so the installation directory stays clean
+    on uninstall. In legacy portable/test layouts, preserves ``<app_dir>/data/docfinder.ico``.
     """
-    data_dir = os.path.join(app_dir, "data")
-    ico_path = os.path.abspath(os.path.join(data_dir, _ICON_NAME))
+    from core.config import DATA_DIR_POINTER_FILE, get_data_dir, get_install_dir
 
-    if os.path.isfile(ico_path) and _is_valid_ico(ico_path):
-        return ico_path
+    data_ico = os.path.abspath(os.path.join(get_data_dir(app_dir), _ICON_NAME))
+    local_ico = os.path.abspath(os.path.join(app_dir, "data", _ICON_NAME))
+    install_root = get_install_dir(app_dir)
+    is_separated_install = (
+        os.path.isfile(os.path.join(install_root, DATA_DIR_POINTER_FILE))
+        or os.path.isfile(os.path.join(app_dir, DATA_DIR_POINTER_FILE))
+        or os.path.abspath(install_root) != os.path.abspath(app_dir)
+    )
+    candidates = [data_ico, local_ico] if is_separated_install else [local_ico, data_ico]
+    for ico_path in candidates:
+        if os.path.isfile(ico_path) and _is_valid_ico(ico_path):
+            return ico_path
 
+    payload = _build_ico_bytes()
+    for ico_path in candidates:
+        try:
+            os.makedirs(os.path.dirname(ico_path), exist_ok=True)
+            tmp_path = ico_path + ".tmp"
+            with open(tmp_path, "wb") as fh:
+                fh.write(payload)
+            os.replace(tmp_path, ico_path)
+            return ico_path
+        except OSError:
+            continue
+    return candidates[-1]
+
+
+def promote_tray_icon(app_dir: str = "") -> bool:
+    """Best-effort set Windows 11 NotifyIconSettings IsPromoted=1 so DocFinder tray icon is always visible."""
+    if os.name != "nt":
+        return False
     try:
-        os.makedirs(data_dir, exist_ok=True)
-        payload = _build_ico_bytes()
-        tmp_path = ico_path + ".tmp"
-        with open(tmp_path, "wb") as fh:
-            fh.write(payload)
-        os.replace(tmp_path, ico_path)
-    except OSError:
-        pass
-    return ico_path
+        import winreg
+
+        promoted = False
+        exe_hint = os.path.normcase(os.path.realpath(os.path.join(app_dir, "DocFinder.exe"))) if app_dir else ""
+        base_key = r"Control Panel\NotifyIconSettings"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base_key, 0, winreg.KEY_READ) as root:
+            count = winreg.QueryInfoKey(root)[0]
+            for i in range(count):
+                sub_name = winreg.EnumKey(root, i)
+                try:
+                    with winreg.OpenKey(
+                        winreg.HKEY_CURRENT_USER,
+                        f"{base_key}\\{sub_name}",
+                        0,
+                        winreg.KEY_READ | winreg.KEY_SET_VALUE,
+                    ) as sub:
+                        try:
+                            exe_val, _ = winreg.QueryValueEx(sub, "ExecutablePath")
+                        except OSError:
+                            continue
+                        norm_val = os.path.normcase(os.path.realpath(os.path.expandvars(str(exe_val))))
+                        if exe_hint and norm_val == exe_hint:
+                            winreg.SetValueEx(sub, "IsPromoted", 0, winreg.REG_DWORD, 1)
+                            promoted = True
+                except OSError:
+                    continue
+        return promoted
+    except Exception:
+        return False
 
 
 def open_windows_tray_settings() -> bool:
@@ -276,20 +328,20 @@ def create_desktop_shortcut(app_dir: str) -> str:
     from core.config import desktop_dir
 
     if os.name != "nt":
-        raise OSError("仅 Windows 支持创建 DocFinder 桌面快捷方式。")
+        raise OSError(copy.DESKTOP_SHORTCUT_WINDOWS_ONLY)
     app_dir = os.path.abspath(app_dir)
     target, arguments = startup_target(app_dir)
     source_script = os.path.join(app_dir, "main.py")
     if arguments:
         if not os.path.isfile(source_script):
-            raise FileNotFoundError(f"找不到启动脚本：{source_script}")
+            raise FileNotFoundError(copy.DESKTOP_SHORTCUT_SCRIPT_MISSING.format(path=source_script))
         if os.path.basename(target).casefold() != "pythonw.exe":
-            raise FileNotFoundError("找不到图形版 Python：pythonw.exe")
+            raise FileNotFoundError(copy.DESKTOP_SHORTCUT_PYTHON_MISSING)
     if not os.path.isfile(target):
-        raise FileNotFoundError(f"找不到启动程序：{target}")
+        raise FileNotFoundError(copy.DESKTOP_SHORTCUT_TARGET_MISSING.format(path=target))
     icon = ensure_app_icon(app_dir)
     if not os.path.isfile(icon):
-        raise OSError(f"无法生成 DocFinder 图标：{icon}")
+        raise OSError(copy.DESKTOP_SHORTCUT_ICON_ERROR.format(path=icon))
     shortcut = os.path.join(desktop_dir(), "DocFinder.lnk")
     script = """
 $ErrorActionPreference = 'Stop'
@@ -330,5 +382,5 @@ try {
         timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if completed.returncode or not os.path.isfile(shortcut):
-        raise OSError((completed.stdout or completed.stderr).strip() or "Windows 未能创建桌面快捷方式。")
+        raise OSError((completed.stdout or completed.stderr).strip() or copy.DESKTOP_SHORTCUT_FAILED)
     return shortcut

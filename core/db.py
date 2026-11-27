@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import stat
+import time
 from contextlib import closing, contextmanager
 from dataclasses import asdict, fields
-from datetime import datetime, timezone
+from datetime import date, datetime, time as day_time, timezone
 from threading import RLock
 
 from .ads_meta import merge_tag_values, read_meta, write_meta
@@ -22,24 +24,21 @@ def _path_key(path: str) -> str:
 
 
 def compute_content_hash(path: str) -> str:
-    """Fingerprint a stable regular file by size and the first/last 4 KiB."""
+    """Hash a stable regular file with bounded memory."""
     try:
         with open(path, "rb") as source:
             start = os.fstat(source.fileno())
             if not stat.S_ISREG(start.st_mode):
                 return ""
-            head = source.read(4096)
-            if start.st_size > 4096:
-                source.seek(max(0, start.st_size - 4096))
-                tail = source.read(4096)
-            else:
-                tail = head
+            digest = hashlib.sha256()
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
             end = os.fstat(source.fileno())
             if (start.st_size, start.st_mtime_ns) != (end.st_size, end.st_mtime_ns):
                 return ""
     except OSError:
         return ""
-    return f"{start.st_size}:{hashlib.sha1(head).hexdigest()}:{hashlib.sha1(tail).hexdigest()}"
+    return f"sha256:{start.st_size}:{digest.hexdigest()}"
 
 
 def _weighted_fields(name, path, meta):
@@ -68,6 +67,13 @@ def _item(row: sqlite3.Row) -> dict:
     del result["search_text"]
     del result["file_identity"]
     return result
+
+
+def is_busy_error(exc):
+    return (getattr(exc, "sqlite_errorcode", 0) & 0xff in (5, 6)  # SQLITE_BUSY, SQLITE_LOCKED
+            or "database is locked" in str(exc).lower()
+            or "database table is locked" in str(exc).lower()
+            or "database is busy" in str(exc).lower())
 
 
 class DocFinderDB:
@@ -232,10 +238,32 @@ class DocFinderDB:
                 self._connection.execute("PRAGMA user_version = 6")
 
     @contextmanager
-    def _transaction(self):
-        with self._lock, self._connection:
-            self._connection.execute("BEGIN IMMEDIATE")
-            yield
+    def _transaction(self, *, wait=None):
+        deadline = None
+        while True:
+            with self._lock:
+                timeout = self._connection.execute("PRAGMA busy_timeout").fetchone()[0]
+                if deadline is None:
+                    budget = timeout / 1000 if wait is None else min(wait, timeout / 1000)
+                    deadline = time.monotonic() + budget
+                # A competing writer must not hold this connection's Python lock
+                # while SQLite waits. Try BEGIN once, then release between attempts.
+                begun = False
+                self._connection.execute("PRAGMA busy_timeout = 0")
+                try:
+                    self._connection.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError as exc:
+                    if not is_busy_error(exc) or time.monotonic() >= deadline:
+                        raise
+                else:
+                    begun = True
+                finally:
+                    self._connection.execute(f"PRAGMA busy_timeout = {timeout}")
+                if begun:
+                    with self._connection:
+                        yield
+                    return
+            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
 
     def close(self):
         with self._lock:
@@ -302,6 +330,16 @@ class DocFinderDB:
             ).fetchone()
         return _item(row) if row is not None else None
 
+    def get_items_by_key(self, keys) -> dict:
+        if not keys:
+            return {}
+        placeholders = ",".join("?" for _ in keys)
+        with self._lock:
+            rows = self._connection.execute(
+                f"SELECT * FROM items WHERE path_key IN ({placeholders})", tuple(keys),
+            ).fetchall()
+        return {row["path_key"]: _item(row) for row in rows}
+
     def _delete(self, path: str):
         return self._connection.execute(
             "DELETE FROM items WHERE path_key = ?", (_path_key(path),)
@@ -314,7 +352,8 @@ class DocFinderDB:
     def search(self, query: str = "", category: str = "all", date_from: str = "",
                date_to: str = "", limit: int | None = 200, *, ai_level: str | None = None,
                pending_only: bool = False, tags_and_name_only: bool = False,
-               fold_duplicates: bool = False) -> list[dict]:
+               fold_duplicates: bool = False, match_mode: str = "and",
+               preferred_category: str = "") -> list[dict]:
         conditions = []
         parameters = []
         if category != CATEGORY_ALL:
@@ -329,12 +368,30 @@ class DocFinderDB:
             parameters.append(ai_level)
         if pending_only:
             conditions.append("i.is_empty = 0 AND i.ai_level = 'none'")
-        if date_from:
-            conditions.append("i.doc_date >= ?")
-            parameters.append(date_from)
-        if date_to:
-            conditions.append("i.doc_date <> '' AND i.doc_date <= ?")
-            parameters.append(date_to)
+        for boundary, operator, clock_time in (
+            (date_from, ">=", day_time.min),
+            (date_to, "<=", day_time.max),
+        ):
+            if not boundary:
+                continue
+            try:
+                day = date.fromisoformat(boundary)
+            except ValueError:
+                continue
+            if day.isoformat() != boundary:
+                continue
+            local_time = datetime.combine(day, clock_time)
+            try:
+                timestamp = local_time.timestamp()
+            except (OSError, OverflowError, ValueError):
+                # Windows localtime rejects pre-epoch dates.
+                timestamp = local_time.replace(tzinfo=timezone.utc).timestamp() + time.timezone
+            # Missing file stats are stored with mtime = 0.
+            conditions.append(
+                f"((i.doc_date <> '' AND i.doc_date {operator} ?) "
+                f"OR (i.doc_date = '' AND i.mtime <> 0 AND i.mtime {operator} ?))"
+            )
+            parameters.extend((boundary, timestamp))
 
         terms = list(dict.fromkeys(query.casefold().split()))
         long_terms = ['"' + term.replace('"', '""') + '"' for term in terms if len(term) >= 3 and "\0" not in term]
@@ -347,66 +404,118 @@ class DocFinderDB:
         joins = ""
         relevance = "0.0"
         score_parameters = []
+        use_union = match_mode == "or"
+        hit_checks = []
+        hit_parameters = []
+        recall_checks = []
+        recall_parameters = []
         if long_terms:
-            match = " AND ".join(long_terms)
+            match = (" OR " if use_union else " AND ").join(long_terms)
+            scope = "{name manual ai} : " if tags_and_name_only else ""
             if tags_and_name_only:
-                match = "{name manual ai} : (" + match + ")"
+                match = scope + "(" + match + ")"
             cte.append("""long_matches AS MATERIALIZED (
                 SELECT rowid, -bm25(item_search_v5, 10.0, 8.0, 5.0, 1.0, 0.0) AS score
                 FROM item_search_v5 WHERE item_search_v5 MATCH ?
             )""")
             cte_parameters.append(match)
-            joins += " JOIN long_matches m ON m.rowid = i.id"
+            if use_union and short_terms:
+                joins += " LEFT JOIN long_matches m ON m.rowid = i.id"
+                recall_checks.append("m.rowid IS NOT NULL")
+            else:
+                joins += " JOIN long_matches m ON m.rowid = i.id"
+            if use_union:
+                for term in long_terms:
+                    hit_checks.append(
+                        "i.id IN (SELECT rowid FROM item_search_v5 WHERE item_search_v5 MATCH ?)"
+                    )
+                    hit_parameters.append(scope + term)
             relevance = "m.score"
         if short_terms:
             joins += " JOIN item_search_v5 f ON f.rowid = i.id"
             predicates = [f"instr(f.{column}, ?) > 0" for column, _ in columns]
+            short_score = []
             for term in short_terms:
-                conditions.append("(" + " OR ".join(predicates) + ")")
-                parameters.extend([term] * len(columns))
+                predicate = "(" + " OR ".join(predicates) + ")"
+                term_parameters = [term] * len(columns)
+                if use_union:
+                    hit_checks.append(predicate)
+                    hit_parameters.extend(term_parameters)
+                    recall_checks.append(predicate)
+                    recall_parameters.extend(term_parameters)
+                else:
+                    conditions.append(predicate)
+                    parameters.extend(term_parameters)
                 for (column, weight), predicate in zip(columns, predicates):
                     if weight:
-                        relevance += f" + CASE WHEN {predicate} THEN {weight}e-6 ELSE 0 END"
+                        short_score.append(f"CASE WHEN {predicate} THEN {weight}e-6 ELSE 0 END")
                         score_parameters.append(term)
+            short_relevance = " + ".join(short_score)
+            if use_union and long_terms:
+                relevance = f"coalesce(m.score, {short_relevance})"
+            else:
+                relevance += " + " + short_relevance
+        if recall_checks:
+            conditions.append("(" + " OR ".join(recall_checks) + ")")
+            parameters.extend(recall_parameters)
         if terms and not any(word in query for word in ("目录", "规划", "培训", "大纲", "清单")):
             relevance = f"""({relevance}) * CASE WHEN EXISTS (
                 SELECT 1 FROM json_each(i.ai_tags)
                 WHERE value IN ('汇总目录', '工作规划', '培训课件')
             ) THEN 0.2 ELSE 1.0 END"""
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
-        cte.append(f"hits AS (SELECT i.*, {relevance} AS relevance FROM items i{joins}{where})")
+        hit_count = " + ".join(f"({check})" for check in hit_checks) or "0"
+        boost_category = bool(preferred_category and preferred_category != CATEGORY_ALL)
+        cat_boost = "(i.category = ?)" if boost_category else "0"
+        cte.append(f"""hits AS (
+            SELECT i.*, {relevance} AS relevance, {hit_count} AS hit_count,
+                   {cat_boost} AS cat_boost
+            FROM items i{joins}{where}
+        )""")
+        order = []
         if fold_duplicates:
-            group = "CASE WHEN content_hash <> '' THEN content_hash ELSE path_key END"
+            group = "CASE WHEN content_hash LIKE 'sha256:%' THEN content_hash ELSE path_key END"
             cte.append(f"""ranked AS (
                 SELECT *, row_number() OVER (PARTITION BY {group} ORDER BY mtime DESC, path_key) AS position,
-                       max(relevance) OVER (PARTITION BY {group}) AS group_score
+                       max(relevance) OVER (PARTITION BY {group}) AS group_score,
+                       max(hit_count) OVER (PARTITION BY {group}) AS group_hit_count,
+                       max(cat_boost) OVER (PARTITION BY {group}) AS group_cat_boost
                 FROM hits
             )""")
-            source, filter_, order = "ranked", " WHERE position = 1", "group_score"
-            projection = """ranked.*, CASE WHEN ranked.content_hash <> '' THEN (
+            source, filter_, score = "ranked", " WHERE position = 1", "group_score"
+            hit_order, category_order = "group_hit_count", "group_cat_boost"
+            projection = """ranked.*, CASE WHEN ranked.content_hash LIKE 'sha256:%' THEN (
                 SELECT count(*) - 1 FROM items copies
                 WHERE copies.content_hash = ranked.content_hash AND copies.content_hash <> ''
             ) ELSE 0 END AS duplicate_count"""
         else:
-            source, filter_, order = "hits", "", "relevance"
+            source, filter_, score = "hits", "", "relevance"
+            hit_order, category_order = "hit_count", "cat_boost"
             projection = "*"
+        if use_union:
+            order.append(f"{hit_order} DESC")
+        if boost_category:
+            order.append(f"{category_order} DESC")
+        order.extend((f"{score} DESC", "updated_at DESC", "path_key ASC"))
+        category_parameters = (preferred_category,) if boost_category else ()
         with self._lock:
             rows = self._connection.execute(
                 f"WITH {', '.join(cte)} SELECT {projection} FROM {source}{filter_} "
-                f"ORDER BY {order} DESC, updated_at DESC, path_key LIMIT ?",
-                (*cte_parameters, *score_parameters, *parameters, -1 if limit is None else max(0, limit)),
+                f"ORDER BY {', '.join(order)} LIMIT ?",
+                (*cte_parameters, *score_parameters, *hit_parameters, *category_parameters,
+                 *parameters, -1 if limit is None else max(0, limit)),
             ).fetchall()
         results = []
         for row in rows:
             item = _item(row)
-            item.pop("position", None)
-            item.pop("group_score", None)
-            item.pop("relevance", None)
+            for column in ("position", "group_score", "group_hit_count", "group_cat_boost",
+                           "relevance", "hit_count", "cat_boost"):
+                item.pop(column, None)
             results.append(item)
         return results
 
     def duplicate_paths(self, content_hash, path):
-        if not content_hash:
+        if not content_hash or not content_hash.startswith("sha256:"):
             return []
         with self._lock:
             return [row[0] for row in self._connection.execute("""
@@ -457,20 +566,36 @@ class DocFinderDB:
         result = dict(updated=0, ads_failed=[])
         unique_paths = {_path_key(path): os.path.abspath(path) for path in paths}
         for path in unique_paths.values():
-            with self._transaction():
+            try:
                 try:
                     info = os.stat(path)
                 except (FileNotFoundError, NotADirectoryError):
                     continue
-                existing = self.get_item(path)
-                meta = _meta(existing) if existing else read_meta(path) or ItemMeta()
-                meta = merge_tag_values(meta, add_tags, remove_tags)
-                self._upsert(path, meta, info.st_size, info.st_mtime,
-                             stat.S_ISDIR(info.st_mode), _identity(info),
-                             content_hash=compute_content_hash(path) if stat.S_ISREG(info.st_mode) else "")
-                if not write_meta(path, meta):
+                digest = compute_content_hash(path) if stat.S_ISREG(info.st_mode) else ""
+                with self._transaction():
+                    current = os.stat(path)
+                    if (_identity(current), current.st_size, current.st_mtime_ns) != (
+                        _identity(info), info.st_size, info.st_mtime_ns
+                    ):
+                        raise OSError("文件在打标期间发生变化")
+                    existing = self.get_item(path)
+                    meta = _meta(existing) if existing else read_meta(path) or ItemMeta()
+                    meta = merge_tag_values(meta, add_tags, remove_tags)
+                    self._upsert(path, meta, info.st_size, info.st_mtime,
+                                 stat.S_ISDIR(info.st_mode), _identity(info),
+                                 content_hash=digest)
+                    stored_on_file = write_meta(path, meta)
+                if not stored_on_file:
                     result["ads_failed"].append(path)
-            result["updated"] += 1
+                result["updated"] += 1
+            except (OSError, sqlite3.Error) as exc:
+                result.setdefault("failed", []).append((path, str(exc)))
+            else:
+                result.setdefault("updated_paths", []).append(path)
+        if "failed" not in result:
+            result.pop("updated_paths", None)
+        else:
+            result.setdefault("updated_paths", [])
         return result
 
     def get_tags_for(self, paths) -> dict:
@@ -505,7 +630,7 @@ class DocFinderDB:
             return paths
 
     def update_ai_meta(self, path, summary, ai_tags, doc_date, doc_type, entities,
-                       ai_level="fine") -> ItemMeta:
+                       ai_level="fine", *, on_ads_failure=None) -> ItemMeta:
         with self._transaction():
             item = self.get_item(path)
             if item is None:
@@ -519,7 +644,8 @@ class DocFinderDB:
             meta.updated_at = datetime.now(timezone.utc).isoformat()
             self._upsert(item["path"], meta, item["size"], item["mtime"], item["is_dir"],
                          ai_level=ai_level)
-            write_meta(item["path"], meta)
+            stored_on_file = write_meta(item["path"], meta)
+        self._report_ads_failure(item["path"], stored_on_file, on_ads_failure)
         return meta
 
     def mark_read_failed(self, path: str) -> bool:
@@ -538,10 +664,19 @@ class DocFinderDB:
             meta.summary = ""
             self._upsert(item["path"], meta, item["size"], item["mtime"], item["is_dir"],
                          ai_level="empty")
-            write_meta(item["path"], meta)
+            stored_on_file = write_meta(item["path"], meta)
+        self._report_ads_failure(item["path"], stored_on_file, None)
         return meta
 
-    def update_manual_summary(self, path: str, summary: str) -> bool:
+    @staticmethod
+    def _report_ads_failure(path, stored_on_file, callback):
+        if not stored_on_file:
+            if callback is None:
+                logging.getLogger(__name__).warning("元数据仅保存到索引，无法写入文件：%s", path)
+            else:
+                callback(path)
+
+    def update_manual_summary(self, path: str, summary: str, *, on_ads_failure=None) -> bool:
         with self._transaction():
             item = self.get_item(path)
             if item is None:
@@ -550,7 +685,8 @@ class DocFinderDB:
             meta.summary = summary
             self._upsert(item["path"], meta, item["size"], item["mtime"], item["is_dir"],
                          ai_level=item["ai_level"])
-            write_meta(item["path"], meta)
+            stored_on_file = write_meta(item["path"], meta)
+        self._report_ads_failure(item["path"], stored_on_file, on_ads_failure)
         return True
 
     def data_version(self) -> int:
@@ -563,8 +699,10 @@ class DocFinderDB:
                 "SELECT path_key, path, file_identity, content_hash, size, mtime FROM items"
             ).fetchall()
 
-    def _set_file_snapshot(self, key, identity, size, mtime, content_hash):
+    def _set_file_snapshot(self, key, identity, size, mtime, content_hash, changed=False):
         self._connection.execute(
-            "UPDATE items SET file_identity = ?, size = ?, mtime = ?, content_hash = ? WHERE path_key = ?",
-            (identity, size, mtime, content_hash, key),
+            """UPDATE items SET file_identity = ?, size = ?, mtime = ?, content_hash = ?,
+               ai_level = CASE WHEN ? AND is_empty THEN 'none' ELSE ai_level END,
+               is_empty = CASE WHEN ? THEN 0 ELSE is_empty END WHERE path_key = ?""",
+            (identity, size, mtime, content_hash, changed, changed, key),
         )

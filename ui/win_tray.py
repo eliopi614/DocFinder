@@ -11,6 +11,8 @@ from ctypes import wintypes
 import os
 import threading
 from typing import Callable
+from ui import copy_text as copy
+
 
 user32 = ctypes.windll.user32
 shell32 = ctypes.windll.shell32
@@ -191,8 +193,8 @@ class NativeWinTray:
         if not hmenu:
             return
         try:
-            user32.AppendMenuW(hmenu, MF_STRING, ID_OPEN, "打开主界面")
-            user32.AppendMenuW(hmenu, MF_STRING, ID_QUIT, "退出")
+            user32.AppendMenuW(hmenu, MF_STRING, ID_OPEN, copy.TRAY_OPEN)
+            user32.AppendMenuW(hmenu, MF_STRING, ID_QUIT, copy.TRAY_QUIT)
             pt = wintypes.POINT()
             user32.GetCursorPos(ctypes.byref(pt))
             user32.SetForegroundWindow(hwnd)

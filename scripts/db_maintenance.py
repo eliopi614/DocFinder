@@ -147,14 +147,16 @@ def _reset_ai_rows(conn: sqlite3.Connection, level_filter: bool, has_fts: bool) 
     else:
         had_content = _count_with_ai_content(conn)
 
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(items)")}
+    empty_reset = ", is_empty = 0" if "is_empty" in columns else ""
     with conn:
         for item_id, name, path, tag_text in rows:
             search_text = "\n".join((name, path, tag_text)).casefold()
             conn.execute(
-                """
+                f"""
                 UPDATE items
                    SET summary = '', ai_tags = '[]', entities = '[]',
-                       doc_date = '', doc_type = '', ai_level = 'none',
+                       doc_date = '', doc_type = '', ai_level = 'none'{empty_reset},
                        search_text = ?
                  WHERE id = ?
                 """,

@@ -263,8 +263,42 @@ def _extract_pdf(path: str) -> str:
             return _pdf_text(data)
 
 
+def _pdf_has_encryption(data):
+    trailers = iter(_PDF_TRAILER.finditer(data))
+    trailer = next(trailers, None)
+    dictionaries = []
+    for obj in _PDF_OBJECT.finditer(data):
+        while trailer is not None and trailer.start() < obj.end():
+            if trailer.start() < obj.start():
+                dictionaries.append(trailer[1])
+            trailer = next(trailers, None)
+        stream = _PDF_STREAM.match(data, *obj.span(1))
+        if stream and re.search(rb"/Type\s*/XRef\b", stream[1]):
+            dictionaries.append(stream[1])
+    if trailer is not None:
+        dictionaries.append(trailer[1])
+        dictionaries.extend(match[1] for match in trailers)
+    for dictionary in dictionaries:
+        # Ignore strings, comments, and nested dictionaries.
+        depth = 1
+        for token in _PDF_DICT_TOKENS.findall(dictionary):
+            if token == b"<<":
+                depth += 1
+            elif token == b">>":
+                depth -= 1
+            elif depth == 1 and token == b"/Encrypt":
+                return True
+    return False
+
+
+_PDF_TRAILER = re.compile(rb"(?m)^\s*trailer\s*<<(.*?)>>\s*(?:startxref|%%EOF|\Z)", re.S)
+_PDF_DICT_TOKENS = re.compile(rb"\((?:\\.|[^\\)])*\)|%[^\r\n]*|<<|>>|/[^\s<>()\[\]/%]+", re.S)
+
+
 def _pdf_text(data):
-    if data.find(b"/Encrypt") >= 0:
+    # Encryption is declared by the trailer (or an xref stream dictionary).
+    # Inspect structural dictionaries, excluding document content streams.
+    if _pdf_has_encryption(data):
         return ""
     chunks = []
     for obj in _PDF_OBJECT.finditer(data):
@@ -361,6 +395,19 @@ def is_empty_document(path: str) -> bool:
     except (OSError, ValueError, RuntimeError, ET.ParseError, zipfile.BadZipFile):
         return False
     return False
+
+
+def extract_comparison_text(path: str) -> str:
+    """Return unsampled text for the supported Word/PDF conversion pair."""
+    try:
+        extension = os.path.splitext(path)[1].lower()
+        if extension == ".docx":
+            return _extract_docx(path)
+        if extension == ".pdf":
+            return _extract_pdf(path)
+    except (OSError, ValueError, RuntimeError, KeyError, ET.ParseError, zipfile.BadZipFile):
+        pass
+    return ""
 
 
 def extract_text(path: str, max_chars: int = 4000) -> str:

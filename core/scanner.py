@@ -80,57 +80,114 @@ def sync_directories(db: DocFinderDB, roots: list[str], remove_missing: bool = T
              for root in roots for path, info in _entries(root)}
     work_keys = {key for key, (path, info) in paths.items() if is_work_document(path, info)}
     counts = dict(scanned=len(work_keys), added=0, updated=0, removed=0, new_documents=0)
-    with db._transaction():
-        locations = db._indexed_locations()
-        indexed = {row["path_key"] for row in locations}
-        identities = Counter(row["file_identity"] for row in locations)
-        available_roots = [_path_key(root) for root in _roots(roots)]
-        missing = []
-        for location in locations:
-            key, path, identity = location["path_key"], location["path"], location["file_identity"]
-            if not _in_roots(key, available_roots):
+    locations = db._indexed_locations()
+    indexed = {row["path_key"] for row in locations}
+    identities = Counter(row["file_identity"] for row in locations)
+    available_roots = [_path_key(root) for root in _roots(roots)]
+    missing = []
+    snapshots = {}
+
+    def sample(path, info):
+        try:
+            digest = compute_content_hash(path)
+            current = os.lstat(path)
+        except OSError:
+            return None
+        if digest and (_identity(current), current.st_size, current.st_mtime_ns) == (
+            _identity(info), info.st_size, info.st_mtime_ns
+        ):
+            return current, digest
+        return None
+
+    for location in locations:
+        key, path, identity = location["path_key"], location["path"], location["file_identity"]
+        if not _in_roots(key, available_roots):
+            continue
+        try:
+            info = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            missing.append(location)
+            continue
+        except OSError:
+            continue
+        if key not in paths or not stat.S_ISREG(info.st_mode) or _is_reparse(info):
+            continue
+        changed = (_identity(info), info.st_size, info.st_mtime) != (identity, location["size"], location["mtime"])
+        previous = location["content_hash"]
+        if changed or not previous.startswith("sha256:"):
+            snapshot = sample(path, info)
+            if snapshot:
+                info, digest = snapshot
+                snapshots[key] = (path, info, digest, changed or (previous.startswith("sha256:") and previous != digest))
+
+    wanted = {row["file_identity"] for row in missing
+              if row["file_identity"] and identities[row["file_identity"]] == 1}
+    targets = defaultdict(list)
+    if wanted:
+        for key, (path, _) in paths.items():
+            if key in indexed:
                 continue
             try:
+                # DirEntry.stat may omit Windows file identity fields.
                 info = os.lstat(path)
+            except OSError:
+                continue
+            identity = _identity(info)
+            if identity in wanted and not _is_reparse(info) and stat.S_ISREG(info.st_mode):
+                targets[identity].append((key, path, info))
+
+    moves = {}
+    for identity, matches in targets.items():
+        if len(matches) == 1:
+            key, target, info = matches[0]
+            snapshot = sample(target, info)
+            if snapshot:
+                moves[identity] = (key, target, *snapshot)
+
+    def unchanged(path, previous):
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return False
+        return (not _is_reparse(info) and
+                (_identity(info), info.st_size, info.st_mtime_ns) ==
+                (_identity(previous), previous.st_size, previous.st_mtime_ns))
+
+    with db._transaction():
+        available_roots = [_path_key(root) for root in _roots(available_roots)]
+        current = {row["path_key"]: row for row in db._indexed_locations()}
+        indexed = set(current)
+        for old in locations:
+            key = old["path_key"]
+            if key in snapshots and current.get(key) == old and _in_roots(key, available_roots):
+                path, info, digest, changed = snapshots[key]
+                if unchanged(path, info):
+                    db._set_file_snapshot(key, _identity(info), info.st_size, info.st_mtime, digest, changed)
+        current_identities = Counter(row["file_identity"] for row in current.values())
+        for old in missing:
+            key, path, identity = old["path_key"], old["path"], old["file_identity"]
+            if current.get(key) != old or not _in_roots(key, available_roots):
+                continue
+            try:
+                os.lstat(path)
             except (FileNotFoundError, NotADirectoryError):
-                missing.append((path, identity))
+                pass
             except OSError:
                 continue
             else:
-                current_identity = _identity(info)
-                if key in paths and stat.S_ISREG(info.st_mode) and not _is_reparse(info):
-                    if (not location["content_hash"] or current_identity != identity or
-                            info.st_size != location["size"] or info.st_mtime != location["mtime"]):
-                        db._set_file_snapshot(key, current_identity, info.st_size, info.st_mtime,
-                                              compute_content_hash(path))
-
-        # Match stable file IDs on the same volume. Copies and ambiguous hard links
-        # cannot claim a missing item's metadata.
-        wanted = {identity for _, identity in missing if identity and identities[identity] == 1}
-        targets = defaultdict(list)
-        if wanted:
-            for key, (path, _) in paths.items():
-                if key in indexed or not _in_roots(key, available_roots):
+                continue
+            move = moves.get(identity)
+            if move and current_identities[identity] == 1:
+                target_key, target, info, digest = move
+                if target_key not in indexed and unchanged(target, info):
+                    item = db.get_item(path)
+                    db._upsert(target, _meta(item), info.st_size, info.st_mtime, False, identity,
+                               item["ai_level"], digest)
+                    db._delete(path)
+                    indexed.add(target_key)
+                    counts["updated"] += 1
                     continue
-                try:
-                    info = os.lstat(path)
-                except OSError:
-                    continue
-                identity = _identity(info)
-                if identity in wanted and not _is_reparse(info) and stat.S_ISREG(info.st_mode):
-                    targets[identity].append((key, path, info))
-
-        for path, identity in missing:
-            matches = targets.get(identity, ())
-            if identity and identities[identity] == 1 and len(matches) == 1:
-                key, target, info = matches[0]
-                item = db.get_item(path)
-                db._upsert(target, _meta(item), info.st_size, info.st_mtime, False, identity, item["ai_level"],
-                           compute_content_hash(target))
-                db._delete(path)
-                indexed.add(key)
-                counts["updated"] += 1
-            elif remove_missing:
+            if not move and remove_missing:
                 counts["removed"] += db._delete(path)
         counts["new_documents"] = len(work_keys - indexed)
     return counts

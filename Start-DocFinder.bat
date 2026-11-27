@@ -8,12 +8,8 @@ for %%P in (pythonw.exe) do if not defined PYW set "PYW=%%~$PATH:P"
 if not defined PYW if exist "%~dp0.venv\Scripts\pythonw.exe" set "PYW=%~dp0.venv\Scripts\pythonw.exe"
 if not defined PYW if exist "%~dp0venv\Scripts\pythonw.exe" set "PYW=%~dp0venv\Scripts\pythonw.exe"
 
-if defined PYW (
-    start "" "%PYW%" "%~dp0main.py"
-    exit /b 0
-)
+if defined PYW goto run_pythonw
 
-rem 回退到 python.exe（会带控制台窗口）
 where python >nul 2>nul
 if errorlevel 1 (
     echo [DocFinder] 未找到 Python，请先安装 Python 3 并加入 PATH。
@@ -21,4 +17,15 @@ if errorlevel 1 (
     exit /b 1
 )
 python "%~dp0main.py"
-exit /b 0
+goto check_result
+
+:run_pythonw
+start "" /wait "%PYW%" "%~dp0main.py"
+
+:check_result
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" (
+    echo [DocFinder] Python failed with exit code %RC%.
+    pause
+)
+exit /b %RC%

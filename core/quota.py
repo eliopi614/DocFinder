@@ -4,13 +4,14 @@ import json
 import math
 import os
 import tempfile
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime
 from pathlib import Path
 from threading import Lock
 
-from .config import get_app_dir
+from .config import get_data_dir
 
 _current = ContextVar("docfinder_ai_task", default=None)
 _KINDS = {"coarse", "fine", "direct", "inventory", "search"}
@@ -85,10 +86,55 @@ class _Task:
                     balance_change=self.balance_change.copy(), usage=self.usage.copy())
 
 
+@contextmanager
+def _stats_lock(path):
+    """Serialize the JSON read/merge/replace across processes."""
+    with path.open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            yield
+
+
 class QuotaTracker:
     def __init__(self, stats_path=None):
-        self.path = Path(stats_path) if stats_path is not None else Path(get_app_dir()) / "data" / "ai_stats.json"
+        self.path = Path(stats_path) if stats_path is not None else Path(get_data_dir()) / "ai_stats.json"
         self._lock = Lock()
+        self.last_error = ""
+        try:
+            self._state = self._read_state()
+        except OSError as exc:
+            self._state = {}
+            self.last_error = str(exc)
+
+    def _read_state(self):
         try:
             state = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(state, dict):
@@ -97,10 +143,9 @@ class QuotaTracker:
                 raise ValueError("Invalid statistics counters")
             if not isinstance(state.get("tasks", []), list):
                 raise ValueError("Invalid task history")
-            self._state = state
-        except (OSError, ValueError):
-            self._state = {}
-        self.last_error = ""
+            return state
+        except (FileNotFoundError, ValueError):
+            return {}
 
     @contextmanager
     def task(self, kind, *, allowed=lambda: True):
@@ -122,32 +167,42 @@ class QuotaTracker:
             return dict(self._state.get("today", {}), last=dict(self._state.get("last", {})))
 
     def _record(self, last):
-        with self._lock:
-            day = date.today().isoformat()
-            if self._state.get("day") != day:
-                self._state.update(day=day, today={})
-            today = self._state.setdefault("today", {})
-            for field in ("calls", "files", "input_chars"):
-                previous = today.get(field, 0)
-                today[field] = (previous if type(previous) is int and previous >= 0 else 0) + last[field]
-            last["finished_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
-            self._state["last"] = last
-            self._state.setdefault("tasks", []).append(last)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            # Acquire the file lock without blocking the UI's in-process reader.
+            with _stats_lock(self.path.with_suffix(self.path.suffix + ".lock")), self._lock:
+                self._state = self._read_state()
+                self._merge_and_save(last)
+        except OSError as exc:
+            self.last_error = str(exc)
+
+    def _merge_and_save(self, last):
+        day = date.today().isoformat()
+        if self._state.get("day") != day:
+            self._state.update(day=day, today={})
+        today = self._state.setdefault("today", {})
+        for field in ("calls", "files", "input_chars"):
+            previous = today.get(field, 0)
+            today[field] = (previous if type(previous) is int and previous >= 0 else 0) + last[field]
+        last["finished_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        self._state["last"] = last
+        history = self._state.setdefault("tasks", [])
+        history.append(last)
+        del history[:-500]
+        pending = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
+                                             prefix=".quota-", delete=False) as output:
+                pending = output.name
+                json.dump(self._state, output, ensure_ascii=False, allow_nan=False)
+            os.replace(pending, self.path)
             pending = None
-            try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
-                                                 prefix=".quota-", delete=False) as output:
-                    pending = output.name
-                    json.dump(self._state, output, ensure_ascii=False, allow_nan=False)
-                os.replace(pending, self.path)
-                pending = None
-                self.last_error = ""
-            except OSError as exc:
-                self.last_error = str(exc)
-            finally:
-                if pending is not None:
-                    try:
-                        os.unlink(pending)
-                    except OSError:
-                        pass
+            self.last_error = ""
+        except OSError as exc:
+            self.last_error = str(exc)
+        finally:
+            if pending is not None:
+                try:
+                    os.unlink(pending)
+                except OSError:
+                    pass

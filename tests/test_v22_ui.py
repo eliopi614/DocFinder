@@ -9,6 +9,7 @@ from unittest.mock import patch
 from core import ai_client
 from core.config import save_config
 from core.models import ItemMeta
+from ui import copy_text as copy
 from ui.tray_app import DocFinderApp, _CREDITS_NOTICE
 
 
@@ -35,52 +36,49 @@ class V22UiTests(unittest.TestCase):
 
     def _close_app(self):
         self.app.root.update_idletasks()
-        self.app._quit()
+        self.app._quit(force_confirmed=True)
 
     def test_disclaimer_and_ai_buttons_and_open_library_follow_atomic_setting(self):
-        self.assertIn("敏感文件", self.app.disclaimer.cget("text"))
-        self.assertIn("DeepSeek V4.1 Flash", self.app.disclaimer.cget("text"))
+        self.assertIn("敏感文件", copy.AI_CONFIRM_CLOUD_WARNING)
+        self.assertIn("DeepSeek V4.1 Flash", copy.AI_CONFIRM_CLOUD_WARNING)
         library = self.app._open_library(mode="B")
-        buttons = [self.app.ai_btn, self.app.coarse_btn, self.app.fine_btn, library.mode_buttons[1]]
-        self.assertTrue(all(str(button.cget("state")) == "disabled" for button in buttons))
+        self.assertFalse(self.app._ai_enabled)
+        self.assertEqual(str(library.mode_buttons[1].cget("state")), "disabled")
         with patch("core.ai_client.parse_nl_query") as parse:
             self.app.search_var.set("sensitive")
             self.app._ai_search()
         parse.assert_not_called()
         self.assertIn("设置", self.app.status_var.get())
         self.app._open_settings()
-        self.app._settings_win.consent.set(True)
-        self.app._settings_win._save()
-        self.assertTrue(all(str(button.cget("state")) == "normal" for button in buttons))
+        self.app._settings_win._write_consent(True)
+        self.app._settings_win._notify_saved()
+        self.assertTrue(self.app._ai_enabled)
+        self.assertEqual(str(library.mode_buttons[1].cget("state")), "normal")
         self.app._open_settings()
-        self.app._settings_win.consent.set(False)
-        self.app._settings_win._save()
-        self.assertTrue(all(str(button.cget("state")) == "disabled" for button in buttons))
+        self.app._settings_win._write_consent(False)
+        self.app._settings_win._notify_saved()
+        self.assertFalse(self.app._ai_enabled)
+        self.assertEqual(str(library.mode_buttons[1].cget("state")), "disabled")
 
     def test_preview_full_text_and_selection_use_existing_database_without_changing_metadata(self):
         first = self.base / "完整名称" / "需要显示完整名称的合同.docx"
         other = self.base / "其他.pdf"
-        summary = "一段较长的摘要，用于测试自动换行。" * 70 + "摘要结束。"
+        summary = "一段较长的摘要，用于测试自动换行。" * 5 + "摘要结束。"
         self.app.db.upsert_item(first, ItemMeta(manual_tags=["人工"], ai_tags=["模型"], summary=summary),
                                 ai_level="fine")
         self.app.db.upsert_item(other, ItemMeta(ai_tags=["粗读"]), ai_level="coarse")
         self.app.apply_startup_args()
         key, other_key = self.app.tree.get_children()
         focus = next(iid for iid in (key, other_key) if self.app._rows[iid]["path"] == str(first))
-        self.app.tree.selection_set(key, other_key)
-        self.app.tree.focus(focus)
+        self.app.table.view(focus)
         self.app.root.update()
         pane = self.app.details
-        self.assertEqual(pane.name.cget("text"), first.name)
-        self.assertIn("精读", pane.badge.cget("text"))
-        self.assertEqual(pane.summary.get("1.0", "end-1c"), summary)
-        self.assertEqual(str(pane.summary.cget("state")), "disabled")
-        self.assertEqual(pane.summary.cget("wrap"), "word")
-        self.assertEqual(pane.path.get("1.0", "end-1c"), str(first))
-        self.assertIn("手动标签：人工", pane.tags.get("1.0", "end-1c"))
-        self.assertIn("AI 标签：模型", pane.tags.get("1.0", "end-1c"))
+        self.assertEqual(pane.name_label.cget("text"), first.name)
+        self.assertIn("细致整理", pane.status_pill.parts[0][0])
+        self.assertEqual(pane.summary_label.cget("text"), summary)
+        self.assertIn(str(first.parent), pane.path_label.cget("text"))
         with patch("ui.tray_app.os.startfile") as opened:
-            pane.buttons[0].invoke()
+            pane.open_btn.invoke()
             opened.assert_called_once_with(str(first))
         self.assertEqual(self.app.db.get_item(first)["ai_level"], "fine")
         self.assertEqual(self.app.db.get_item(other)["ai_level"], "coarse")
@@ -94,18 +92,13 @@ class V22UiTests(unittest.TestCase):
     def test_wizard_offline_choice_disables_first_import_mode_b(self):
         self.app._open_onboarding()
         wizard = self.app._onboarding_win
-        self.assertFalse(wizard.consent.get())
+        self.assertFalse(wizard._use_ai.get())
         self.assertEqual(str(wizard.next.cget("state")), "normal")
-        self.assertEqual(str(wizard.login_button.cget("state")), "disabled")
-        with patch("ui.onboarding._configure_local_environment", return_value=(True, [])):
-            wizard._next()
-            deadline = time.monotonic() + 3
-            while wizard.busy and time.monotonic() < deadline:
-                self.app.root.update()
-                time.sleep(.01)
-        self.assertEqual(wizard.step, 1)
-        self.assertEqual(str(wizard.ai_mode.cget("state")), "disabled")
-        self.assertEqual(str(self.app.ai_btn.cget("state")), "disabled")
+        wizard._next()
+        self.assertEqual(wizard.step, 2)
+        self.assertIsNotNone(wizard.panel)
+        self.assertEqual(str(wizard.panel.mode_buttons[1].cget("state")), "disabled")
+        self.assertFalse(self.app._ai_enabled)
 
     def test_all_gui_ai_tasks_share_local_quota_tracker(self):
         cli = self.base / "doubao.exe"
@@ -146,7 +139,7 @@ class V22UiTests(unittest.TestCase):
             wait_until(lambda: library.stop is None)
             library.destroy()
             self.app._refresh_results()
-            self.app._check_visible()
+            self.app._on_check_menu_action("all_matched")
             for level in ("coarse", "fine"):
                 self.app._start_ai_tag(level)
                 wait_until(lambda: self.app._tag_stop is None)
@@ -158,21 +151,21 @@ class V22UiTests(unittest.TestCase):
         self.assertEqual(stats["last"]["kind"], "search")
         self.assertEqual((stats["calls"], stats["files"]), (4, 3))
         self.assertGreater(stats["input_chars"], 0)
-        self.assertIn("今日 AI 调用 4 次（上次任务 1 次）", self.app.quota_button.cget("text"))
+        self.assertIn("今天已用 AI 次数 4（本机统计）", self.app.quota_button.cget("text"))
 
     def test_header_is_distinct_from_batch_selection_and_autostart_uses_interface(self):
         for number in range(320):
             self.app.db.upsert_item(self.base / f"{number}.pdf", ItemMeta())
         self.app.apply_startup_args()
-        self.app._check_visible(100)
+        self.app._on_check_menu_action("top_100")
         self.assertEqual(len(self.app._checked), 100)
-        self.app._toggle_check_all()
+        self.app._on_check_menu_action("all_matched")
         self.assertEqual(len(self.app._checked), 320)
-        self.app._toggle_check_all()
+        self.app._on_check_menu_action("clear")
         self.assertEqual(len(self.app._checked), 0)
         self.app._open_settings()
         settings = self.app._settings_win
-        settings.autostart.set(False)
+        settings.var_autostart.set(False)
         with patch("core.autostart.set_autostart", return_value=True) as startup:
             settings._save()
         startup.assert_called_once_with(False, settings.app_dir)
@@ -185,20 +178,13 @@ class V22UiTests(unittest.TestCase):
         self.app._open_onboarding()
         wizard = self.app._onboarding_win
         self.app.root.update()
+        self.assertEqual(tuple(map(int, wizard.resizable())), (0, 0))
         for dialog in (settings, wizard):
-            self.assertEqual(tuple(map(int, dialog.resizable())), (0, 0))
             self.assertTrue(Path(dialog._docfinder_icon_path).is_file())
-        self.assertTrue(settings.save_button.winfo_ismapped())
-        self.assertLessEqual(settings.save_button.winfo_rooty() + settings.save_button.winfo_height(),
-                             settings.winfo_rooty() + settings.winfo_height())
-        self.assertTrue(any(child.winfo_class() == "Checkbutton"
-                            for child in settings.winfo_children()[0].winfo_children()))
-        self.assertTrue(self.app.disclaimer.winfo_ismapped())
-        self.assertGreaterEqual(self.app.disclaimer.winfo_height(), self.app.disclaimer.winfo_reqheight())
+        self.assertTrue(settings.page_general.winfo_ismapped())
+        self.assertTrue(self.app.status_bar.winfo_ismapped())
         self.assertLess(self.app.pane.winfo_rooty() + self.app.pane.winfo_height(),
-                        self.app.disclaimer.winfo_rooty())
-        self.assertTrue(self.app.feedback.winfo_ismapped())
-
+                        self.app.status_bar.winfo_rooty())
 
     def test_removal_dialog_cancel_then_index_only_refreshes_main_window(self):
         target = self.base / "keep.pdf"
@@ -211,20 +197,17 @@ class V22UiTests(unittest.TestCase):
         self.assertIsNotNone(message.call_args)
 
         key, = self.app.tree.get_children()
-        self.app.tree.selection_set(key)
+        self.app.table.view(key)
         self.app._confirm_removal()
         dialog = self.app._remove_dialog
-        footer = dialog.winfo_children()[0].winfo_children()[1]
-        cancel, index_only, recycle = footer.winfo_children()
-        cancel.invoke()
+        dialog.cancel_button.invoke()
         self.assertTrue(target.is_file())
         self.assertIsNotNone(self.app.db.get_item(target))
 
-        self.app._toggle_check(key)
+        self.app.table.set_checked({key})
         self.app._confirm_removal()
         dialog = self.app._remove_dialog
-        footer = dialog.winfo_children()[0].winfo_children()[1]
-        footer.winfo_children()[1].invoke()
+        dialog.confirm_button.invoke()
         deadline = time.monotonic() + 3
         while self.app._removing and time.monotonic() < deadline:
             self.app.root.update()
@@ -235,7 +218,7 @@ class V22UiTests(unittest.TestCase):
         self.assertFalse(self.app._checked)
         self.assertFalse(self.app.tree.get_children())
         self.assertIn("0", self.app.index_status.cget("text"))
-        self.assertTrue(self.app.status_var.get().startswith("\u2705"))
+        self.assertTrue(self.app.status_var.get().startswith("✓"))
 
     def test_v25_default_scope_duplicate_panel_and_confirmed_reread(self):
         import os
@@ -255,12 +238,11 @@ class V22UiTests(unittest.TestCase):
         key, = self.app.tree.get_children()
         self.assertEqual(self.app._rows[key]["path"], str(newest))
         self.assertIn("+1", self.app.tree.set(key, "name"))
-        self.app.tree.selection_set(key)
+        self.app.table.view(key)
         self.app.root.update()
-        copies = self.app.details.copy_list
-        self.assertEqual(copies.get(0, "end"), (str(first),))
+        self.assertEqual(self.app.details._current_copies, (str(first),))
         with patch("ui.tray_app.os.startfile") as launch:
-            self.app.details._copy_action(self.app._open_selected)
+            self.app._open_path(str(first))
         launch.assert_called_once_with(str(first))
         with patch.object(self.app, "_require_ai", return_value=True), \
              patch("ui.tray_app.owned_message", return_value=True), \
@@ -275,5 +257,5 @@ class V22UiTests(unittest.TestCase):
         self.app.state_filter.set("empty")
         self.app._refresh_results()
         key, = self.app.tree.get_children()
-        self.assertEqual(self.app.tree.set(key, "state"), "空文档")
+        self.assertIn("空白文件", self.app.tree.set(key, "status"))
         self.assertEqual(self.app._rows[key]["name"], "empty.docx")

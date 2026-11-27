@@ -7,21 +7,45 @@
 param([switch]$PrintCommand)
 
 $ErrorActionPreference = 'Stop'
+try {
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+} catch {}
 
 $ScriptDir   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectRoot = Split-Path -Parent $ScriptDir
-$DocFinder   = Join-Path $ProjectRoot 'DocFinder.exe'
-$TagBat      = Join-Path $ProjectRoot 'Tag-Files.bat'
+$InstallRoot = Split-Path -Parent $ProjectRoot
+
+$DocFinder = $null
+foreach ($candidate in @(
+    (Join-Path $ProjectRoot 'DocFinder.exe'),
+    (Join-Path $InstallRoot 'DocFinder.exe')
+)) {
+    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+        $DocFinder = $candidate
+        break
+    }
+}
+
+$TagBat = $null
+foreach ($candidate in @(
+    (Join-Path $ProjectRoot 'Tag-Files.bat'),
+    (Join-Path $InstallRoot 'Tag-Files.bat')
+)) {
+    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+        $TagBat = $candidate
+        break
+    }
+}
 
 $MenuText = 'DocFinder 打标签'
-if (Test-Path -LiteralPath $DocFinder -PathType Leaf) {
+if ($DocFinder) {
     $CommandValue = '"' + $DocFinder + '" --tag "%1"'
     $IconValue = $DocFinder + ',0'
-} elseif (Test-Path -LiteralPath $TagBat -PathType Leaf) {
+} elseif ($TagBat) {
     $CommandValue = '"' + $TagBat + '" "%1"'
     $IconValue = (Join-Path $env:SystemRoot 'System32\shell32.dll') + ',43'
 } else {
-    Write-Host "找不到 DocFinder.exe 或 Tag-Files.bat：$ProjectRoot" -ForegroundColor Red
+    Write-Host "找不到 DocFinder.exe 或 Tag-Files.bat：$ProjectRoot（及上级目录 $InstallRoot）" -ForegroundColor Red
     exit 1
 }
 
